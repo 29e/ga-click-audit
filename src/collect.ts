@@ -7,6 +7,8 @@ export interface ParsedEvent {
   /** dl: 送信元ページのURL */
   pageUrl?: string;
   measurementId?: string;
+  /** _s: ヒットの連番（同じ送信を複数宛先に送ったものの名寄せに使う） */
+  hitSeq?: string;
 }
 
 /**
@@ -36,7 +38,7 @@ export function parseCollect(url: string, body: string | null | undefined): Pars
       else if (k.startsWith('up.')) userProps[k.slice(3)] = v;
       else if (k.startsWith('upn.')) userProps[k.slice(4)] = Number(v);
     }
-    out.push({ name, params, userProps, pageUrl: merged.get('dl') ?? undefined, measurementId: merged.get('tid') ?? undefined });
+    out.push({ name, params, userProps, pageUrl: merged.get('dl') ?? undefined, measurementId: merged.get('tid') ?? undefined, hitSeq: merged.get('_s') ?? undefined });
   }
   return out;
 }

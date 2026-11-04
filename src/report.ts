@@ -7,7 +7,7 @@ const esc = (s: unknown) =>
 const img = (b: Buffer) => `data:image/jpeg;base64,${b.toString('base64')}`;
 
 const STATUS_LABEL: Record<Status, string> = { ok: 'OK', warn: '要確認', ng: 'NG' };
-const ROLE_LABEL: Record<ParamRole, string> = { required: '必須', optional: '任意', global: '共通', unlisted: '登録外' };
+const ROLE_LABEL: Record<ParamRole, string> = { required: '必須', optional: '任意', global: '共通', unlisted: '登録外', observed: '観測' };
 
 function runSummary(r: RunResult, i: number): string {
   const label = r.mode === 'hold' ? '遷移停止' : `通常${i}`;
@@ -71,6 +71,7 @@ export function renderReport(opts: {
   crops: Map<number, Buffer>;
   startedAt: Date;
   durationMs: number;
+  observeOnly: boolean;
 }): string {
   const { config, results } = opts;
   const count = (s: Status) => results.filter((r) => r.status === s).length;
@@ -120,7 +121,7 @@ export function renderReport(opts: {
 <body>
 <header>
   <h1>GAクリック監査レポート</h1>
-  <div class="small muted"><code>${esc(config.url)}</code> ・ ${opts.startedAt.toLocaleString('ja-JP')} ・ ${(opts.durationMs / 1000).toFixed(1)}秒 ・ 通常モード ${config.normalRuns} 回 + 遷移停止モード 1 回 / 要素</div>
+  <div class="small muted"><code>${esc(config.url)}</code> ・ ${opts.startedAt.toLocaleString('ja-JP')} ・ ${(opts.durationMs / 1000).toFixed(1)}秒 ・ 通常モード ${config.normalRuns} 回 + 遷移停止モード 1 回 / 要素${opts.observeOnly ? ' ・ <b>ホワイトリスト未指定（パラメータは観測のみ・照合なし）</b>' : ''}</div>
   <div class="summary">
     <button class="filter on" data-f="all">すべて ${results.length}</button>
     <button class="filter" data-f="ng">NG ${count('ng')}</button>

@@ -21,7 +21,7 @@ export interface Issue {
   event?: string;
 }
 
-export type ParamRole = 'required' | 'optional' | 'global' | 'unlisted';
+export type ParamRole = 'required' | 'optional' | 'global' | 'unlisted' | 'observed';
 
 export interface ParamRow { name: string; value?: string | number; role: ParamRole; ok: boolean; note?: string }
 
@@ -50,7 +50,12 @@ function countByName(evs: ObservedEvent[]): Map<string, number> {
   return m;
 }
 
-export function checkEvent(ev: ObservedEvent, wl: Whitelist): { check: EventCheck; issues: Issue[] } {
+export function checkEvent(ev: ObservedEvent, wl: Whitelist | null): { check: EventCheck; issues: Issue[] } {
+  if (!wl) {
+    // ホワイトリスト未指定: 観測した内容を並べるだけ
+    const rows = Object.entries(ev.params).sort(([a], [b]) => a.localeCompare(b)).map(([name, value]) => ({ name, value, role: 'observed' as const, ok: true }));
+    return { check: { event: ev, known: true, rows }, issues: [] };
+  }
   const spec = wl.events[ev.name];
   const issues: Issue[] = [];
   if (!spec) {
@@ -87,12 +92,12 @@ export function checkEvent(ev: ObservedEvent, wl: Whitelist): { check: EventChec
       issues.push({ level: 'ng', code: 'missing_required', event: ev.name, message: `${ev.name}: 必須パラメータ「${name}」が無い` });
     }
   }
-  const order: Record<ParamRole, number> = { required: 0, optional: 1, global: 2, unlisted: 3 };
+  const order: Record<ParamRole, number> = { required: 0, optional: 1, global: 2, unlisted: 3, observed: 4 };
   rows.sort((a, b) => order[a.role] - order[b.role] || a.name.localeCompare(b.name));
   return { check: { event: ev, known: true, rows }, issues };
 }
 
-export function judge(target: Target, runs: RunResult[], wl: Whitelist): TargetResult {
+export function judge(target: Target, runs: RunResult[], wl: Whitelist | null): TargetResult {
   const issues: Issue[] = [];
   const hold = runs.find((r) => r.mode === 'hold');
   const normals = runs.filter((r) => r.mode === 'normal' && !r.error);
@@ -148,4 +153,28 @@ export function judge(target: Target, runs: RunResult[], wl: Whitelist): TargetR
   const navigations = [...new Set(runs.flatMap((r) => r.navigations.map((n) => (n.popup ? `[別タブ] ${n.url}` : n.url))))];
   const status: Status = issues.some((i) => i.level === 'ng') ? 'ng' : issues.some((i) => i.level === 'warn') ? 'warn' : 'ok';
   return { target, status, issues, checks, otherEvents, gtmClick, navigations, runs };
+}
+
+/**
+ * 観測したイベントからホワイトリストの下書きを作る。
+ * 毎回付いていたパラメータを required、一部でだけ付いていたものを optional にする。
+ */
+export function draftWhitelist(results: TargetResult[]): Whitelist {
+  const seen = new Map<string, { n: number; params: Map<string, number> }>();
+  for (const r of results) {
+    for (const c of r.checks) {
+      const e = seen.get(c.event.name) ?? { n: 0, params: new Map() };
+      e.n++;
+      for (const p of Object.keys(c.event.params)) e.params.set(p, (e.params.get(p) ?? 0) + 1);
+      seen.set(c.event.name, e);
+    }
+  }
+  const events: Whitelist['events'] = {};
+  for (const [name, e] of [...seen].sort(([a], [b]) => a.localeCompare(b))) {
+    const all = [...e.params].sort(([a], [b]) => a.localeCompare(b));
+    const required = all.filter(([, n]) => n === e.n).map(([p]) => p);
+    const optional = all.filter(([, n]) => n < e.n).map(([p]) => p);
+    events[name] = { ...(required.length ? { required } : {}), ...(optional.length ? { optional } : {}) };
+  }
+  return { globalParams: [], allowUnlistedParams: false, events };
 }

@@ -2,7 +2,8 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { chromium } from 'playwright';
 import { loadConfig } from './config.js';
-import { judge, type TargetResult } from './judge.js';
+import YAML from 'yaml';
+import { draftWhitelist, judge, type TargetResult } from './judge.js';
 import { renderReport } from './report.js';
 import { pool, runOnce, snapshot, type Mode } from './runner.js';
 
@@ -38,7 +39,7 @@ export async function runAudit(configPath: string, opts: AuditOptions = {}) {
       judge(t, runs.filter((x) => x.index === t.index).map((x) => x.r), whitelist));
 
     await mkdir(outputDir, { recursive: true });
-    const html = renderReport({ config, results, overview: snap.overview, crops: snap.crops, startedAt, durationMs: Date.now() - startedAt.getTime() });
+    const html = renderReport({ config, results, overview: snap.overview, crops: snap.crops, startedAt, durationMs: Date.now() - startedAt.getTime(), observeOnly: !whitelist });
     const htmlPath = path.join(outputDir, 'index.html');
     await writeFile(htmlPath, html);
     await writeFile(path.join(outputDir, 'results.json'), JSON.stringify({
@@ -46,6 +47,8 @@ export async function runAudit(configPath: string, opts: AuditOptions = {}) {
       startedAt: startedAt.toISOString(),
       results: results.map(({ runs, ...rest }) => ({ ...rest, runs })),
     }, null, 2));
+    await writeFile(path.join(outputDir, 'whitelist.draft.yml'),
+      '# 観測したイベントから自動生成した下書き。毎回付いていたパラメータ=required / 一部だけ=optional\n' + YAML.stringify(draftWhitelist(results)));
     const summary = {
       ng: results.filter((r) => r.status === 'ng').length,
       warn: results.filter((r) => r.status === 'warn').length,

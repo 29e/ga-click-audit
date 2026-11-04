@@ -13,7 +13,10 @@ export function initScript(opts: { patterns: string[]; dataLayerName: string }):
   return `(() => {
   if (window.__gaAuditInstalled) return;
   window.__gaAuditInstalled = true;
-  const report = (p) => { try { if (window.__gaAuditReport) window.__gaAuditReport(p); } catch (e) {} };
+  // ドキュメントごとのID。送信がクリックしたページ（SPAならURLが変わっても同じドキュメント）から出たかの判定に使う
+  const docId = Math.random().toString(36).slice(2);
+  window.__gaAuditDocId = docId;
+  const report = (p) => { try { if (window.__gaAuditReport) window.__gaAuditReport({ ...p, docId }); } catch (e) {} };
   const patterns = ${JSON.stringify(opts.patterns)}.map((s) => new RegExp(s));
   const toAbs = (u) => { try { return new URL(String(u), location.href).href; } catch (e) { return null; } };
   const isCollect = (u) => { const a = toAbs(u); if (!a) return false; const p = new URL(a).pathname; return patterns.some((r) => r.test(p)); };
@@ -65,33 +68,27 @@ export function initScript(opts: { patterns: string[]; dataLayerName: string }):
     for (const k of Object.keys(v).slice(0, 60)) { try { o[k] = summarize(v[k], depth + 1); } catch (e) {} }
     return o;
   };
-  const wrapPush = (arr) => {
-    if (!Array.isArray(arr) || arr.__gaAuditWrapped) return;
-    Object.defineProperty(arr, '__gaAuditWrapped', { value: true });
-    let current = arr.push;
-    let inPush = false;
-    const ours = function (...items) {
-      // GTMは元の push を保存して自分の push から呼び直すので、再入時は素の push で積むだけにする
-      if (inPush) return Array.prototype.push.apply(this, items);
-      inPush = true;
-      try {
-        for (const it of items) report({ kind: 'dl', entry: summarize(it, 0) });
-        return current.apply(this, items);
-      } finally { inPush = false; }
-    };
-    Object.defineProperty(arr, 'push', { configurable: true, get() { return ours; }, set(fn) { current = fn; } });
-  };
+  // dataLayer は push を差し替えずに「読むだけ」にする。
+  // GTMコンテナが複数あると各コンテナが push を順に包むので、こちらが push に手を出すと処理の連鎖を壊す。
+  // 配列の増えた分を短い間隔で読み、ページが閉じる直前にも読み切る。
   const name = ${JSON.stringify(opts.dataLayerName)};
-  let dl = Array.isArray(window[name]) ? window[name] : [];
-  wrapPush(dl);
-  Object.defineProperty(window, name, {
-    configurable: true,
-    get() { return dl; },
-    set(v) {
-      if (Array.isArray(v) && v !== dl) { for (const it of v) report({ kind: 'dl', entry: summarize(it, 0) }); wrapPush(v); }
-      dl = v;
-    },
-  });
+  let seenArr = null;
+  let seenLen = 0;
+  const drain = () => {
+    const arr = window[name];
+    if (!Array.isArray(arr)) return;
+    if (arr !== seenArr) { seenArr = arr; seenLen = 0; }
+    while (seenLen < arr.length) {
+      const it = arr[seenLen++];
+      try { report({ kind: 'dl', entry: summarize(it, 0) }); } catch (e) {}
+    }
+  };
+  setInterval(drain, 50);
+  addEventListener('pagehide', drain, true);
+  addEventListener('beforeunload', drain, true);
+  document.addEventListener('visibilitychange', drain, true);
+  // クリック直後の push を取りこぼさないよう、クリックの後処理でも読む
+  addEventListener('click', () => setTimeout(drain, 0), true);
 })();`;
 }
 
@@ -161,3 +158,18 @@ export const OVERLAY_JS = `(args) => {
 }`;
 
 export const PAGE_SIZE_JS = `() => ({ width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight })`;
+
+/** ページが隠れた・閉じる合図を出す（gtag のたまった送信を吐き出させる） */
+export const FLUSH_JS = `() => {
+  try { Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true }); } catch (e) {}
+  try { Object.defineProperty(document, 'hidden', { value: true, configurable: true }); } catch (e) {}
+  document.dispatchEvent(new Event('visibilitychange'));
+  window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false }));
+}`;
+
+/** FLUSH_JS で隠した状態を元に戻す */
+export const UNFLUSH_JS = `() => {
+  try { delete document.visibilityState; } catch (e) {}
+  try { delete document.hidden; } catch (e) {}
+  document.dispatchEvent(new Event('visibilitychange'));
+}`;

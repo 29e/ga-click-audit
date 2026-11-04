@@ -1,6 +1,6 @@
 import type { Browser, BrowserContext, Page, Route } from 'playwright';
 import type { AuditConfig } from './config.js';
-import { ENUMERATE_JS, OVERLAY_JS, PAGE_SIZE_JS, initScript } from './browser-scripts.js';
+import { ENUMERATE_JS, FLUSH_JS, OVERLAY_JS, PAGE_SIZE_JS, UNFLUSH_JS, initScript } from './browser-scripts.js';
 import { parseCollect } from './collect.js';
 
 export interface Box { x: number; y: number; width: number; height: number }
@@ -36,21 +36,27 @@ export interface ObservedEvent {
 export interface DataLayerEntry { t: number; entry: any }
 export interface Navigation { url: string; popup: boolean }
 
+export interface RawHitRecord { url: string; body: string | null; t: number; sources: HitSource[] }
+
 export interface RunResult {
   mode: Mode;
+  /** 捕まえた送信そのもの（デバッグ用） */
+  rawHits: RawHitRecord[];
   error?: string;
   navigations: Navigation[];
   events: ObservedEvent[];
   dataLayer: DataLayerEntry[];
 }
 
-interface RawHit { url: string; body: string | null; t: number; sources: Set<HitSource> }
+interface RawHit {
+  url: string; body: string | null; t: number; sources: Set<HitSource>;
+  /** ページ内フックが報告した「クリックしたドキュメントからの送信か」（確実） */
+  hookOrigin?: boolean;
+  /** 通信から推定した同じ判定（フックで見えなかった送信用） */
+  netOrigin?: boolean;
+}
 
 const MARK_COLOR = '#e6194b';
-
-function stripHash(u: string): string {
-  try { const x = new URL(u); x.hash = ''; return x.href; } catch { return u; }
-}
 
 /**
  * GA4送信の監視・遷移の保留・dataLayerフックを仕込んだブラウザコンテキストを作る。
@@ -66,49 +72,79 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
     dataLayer: [] as DataLayerEntry[],
     navigations: [] as Navigation[],
     held: [] as Route[],
+    /** クリックしたドキュメントのID（初期スクリプトが振る）。SPAはURLが変わっても同じドキュメント */
+    originDocId: null as string | null,
+    /** クリック後にメインタブで新しいドキュメントが読み込まれた回数 */
+    docEpoch: 0,
   };
   const matchers = cfg.collect.pathPatterns.map((p) => new RegExp(p));
   const isCollect = (u: string) => {
     try { return matchers.some((r) => r.test(new URL(u).pathname)); } catch { return false; }
   };
-  const addHit = (url: string, body: string | null, source: HitSource) => {
+  const addHit = (url: string, body: string | null, source: HitSource, origin: boolean) => {
     if (!state.recording) return;
     // gtag の送信には連番(_s)が入るので、本当の重複送信は別キーになる。同じキー＝同じ送信を別経路で見たもの
     const key = `${url}\n${body ?? ''}`;
     let h = state.hits.get(key);
     if (!h) { h = { url, body, t: Date.now() - state.clickAt, sources: new Set() }; state.hits.set(key, h); }
     h.sources.add(source);
+    if (source === 'page-hook') h.hookOrigin = !!h.hookOrigin || origin;
+    else if (h.netOrigin === undefined) h.netOrigin = origin;
+  };
+  const netOrigin = (r: import('playwright').Request) => {
+    let pg: Page | null = null;
+    try { pg = r.frame().page(); } catch { /* service worker 等 */ }
+    return (pg ? pg === state.mainPage : true) && state.docEpoch === 0;
   };
 
   await ctx.exposeBinding('__gaAuditReport', (_src, p: any) => {
     if (!state.recording || !p) return;
-    if (p.kind === 'hit' && p.url) addHit(p.url, p.body ?? null, 'page-hook');
+    if (p.kind === 'hit' && p.url) addHit(p.url, p.body ?? null, 'page-hook', p.docId === state.originDocId);
     else if (p.kind === 'dl') state.dataLayer.push({ t: Date.now() - state.clickAt, entry: p.entry });
   });
   await ctx.addInitScript({ content: initScript({ patterns: cfg.collect.pathPatterns, dataLayerName: cfg.dataLayerName }) });
 
+  const allowHosts = cfg.network.allowHosts;
+  const isAllowedHost = (u: string) => {
+    if (!allowHosts) return true;
+    let host: string;
+    try { host = new URL(u).hostname; } catch { return true; }
+    return allowHosts.some((h) => host === h || host.endsWith(`.${h}`));
+  };
+
   // 遷移の保留: クリック後のトップレベル遷移を捕まえ、遷移停止モードでは止めたままにする。
   // 遷移先の応答が返らない限り元のページは生きているので、GTMのタグは最後まで動ける。
+  // 通常モードでは stubNavigation で遷移先を空ページに差し替える（実サイトの記事・広告主サイトへ行かない）。
   await ctx.route('**/*', async (route) => {
     const req = route.request();
-    let isTopNav = false;
-    try { isTopNav = req.isNavigationRequest() && req.frame().parentFrame() === null; } catch { /* service worker 等 */ }
-    if (state.recording && isTopNav) {
-      const page = req.frame().page();
-      state.navigations.push({ url: req.url(), popup: page !== state.mainPage });
-      if (mode === 'hold') { state.held.push(route); return; }
+    let isNav = false;
+    let isTop = true;
+    let page: Page | null = null;
+    try { isNav = req.isNavigationRequest(); } catch { /* service worker 等 */ }
+    if (isNav) {
+      try { const f = req.frame(); isTop = f.parentFrame() === null; page = f.page(); } catch { /* 新しい別タブの最初の遷移はフレームがまだ無い */ }
     }
+    if (state.recording && isNav && isTop) {
+      const url = req.url();
+      if (!state.navigations.some((n) => n.url === url)) state.navigations.push({ url, popup: page !== state.mainPage });
+      if (mode === 'hold') { state.held.push(route); return; }
+      if (cfg.stubNavigation) {
+        await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: '<!doctype html><title>ga-click-audit stub</title>' });
+        return;
+      }
+    }
+    if (!isAllowedHost(req.url())) { await route.abort('blockedbyclient'); return; }
     await route.fallback();
   });
   // GA4送信: 記録してから止める（blockSend）か通す
   await ctx.route((u) => isCollect(u.href), async (route) => {
     const r = route.request();
-    addHit(r.url(), r.postData(), 'network');
+    addHit(r.url(), r.postData(), 'network', netOrigin(r));
     if (cfg.blockSend) await route.fulfill({ status: 204, body: '' });
     else await route.fallback();
   });
   // route をすり抜ける送信（ページ終了間際の beacon など）に備えて request イベントでも拾う
-  ctx.on('request', (r) => { if (isCollect(r.url())) addHit(r.url(), r.postData(), 'network'); });
+  ctx.on('request', (r) => { if (isCollect(r.url())) addHit(r.url(), r.postData(), 'network', netOrigin(r)); });
   // 別タブの最初の遷移は route を通らないことがあるので、タブが開いた時点で記録する
   // （別タブは元のページを閉じないので、保留しなくても送信は失われない）
   ctx.on('page', (p) => {
@@ -123,6 +159,7 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
 
   const page = await ctx.newPage();
   state.mainPage = page;
+  page.on('domcontentloaded', () => { if (state.recording) state.docEpoch++; });
 
   const close = async () => {
     for (const r of state.held) await r.abort().catch(() => {});
@@ -186,10 +223,25 @@ export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target
     await gotoAndSettle(s.page, cfg);
     const loc = s.page.locator(target.selector).first();
     await loc.scrollIntoViewIfNeeded({ timeout: 5_000 });
+    // クリック前にたまっている送信（読み込み時のイベント等）を先に吐き出させ、クリック由来と混ざらないようにする
+    if (cfg.flushWaitMs > 0) {
+      await s.page.evaluate(`(${FLUSH_JS})()`);
+      await s.page.waitForTimeout(Math.min(cfg.flushWaitMs, 1_000));
+      await s.page.evaluate(`(${UNFLUSH_JS})()`);
+    }
+    s.state.originDocId = await s.page.evaluate('window.__gaAuditDocId ?? null');
     s.state.recording = true;
     s.state.clickAt = Date.now();
     await loc.click({ timeout: 5_000, noWaitAfter: true });
     await s.page.waitForTimeout(cfg.waitAfterClickMs);
+    // GA4(gtag)はイベントを数秒ためてからまとめて送る。ページが隠れた合図を出して、たまっている分を吐き出させる
+    // （実際のユーザーがタブを閉じた・切り替えたときと同じ動き）
+    if (cfg.flushWaitMs > 0) {
+      // 遷移を保留中のページや開いたばかりの別タブでは evaluate が返らないことがあるので、上限を付けて並列に投げる
+      const withTimeout = (pr: Promise<unknown>) => Promise.race([pr.catch(() => {}), new Promise((r) => setTimeout(r, 1_000))]);
+      await Promise.all(s.ctx.pages().map((p) => withTimeout(p.evaluate(`(${FLUSH_JS})()`))));
+      await s.page.waitForTimeout(cfg.flushWaitMs).catch(() => {});
+    }
   } catch (e: any) {
     error = String(e?.message ?? e).split('\n')[0];
   } finally {
@@ -197,20 +249,28 @@ export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target
     await s.close();
   }
 
-  const origin = stripHash(cfg.url);
   const events: ObservedEvent[] = [];
+  // GA4は同じイベントを複数の宛先（analytics.google.com と stats.g.doubleclick.net 等）に送ることがある。
+  // 測定ID・連番(_s)・内容が同じものは1件にまとめる
+  const byKey = new Map<string, ObservedEvent>();
   for (const h of [...s.state.hits.values()].sort((a, b) => a.t - b.t)) {
-    for (const ev of parseCollect(h.url, h.body)) {
-      events.push({
+    for (const { hitSeq, ...ev } of parseCollect(h.url, h.body)) {
+      const key = hitSeq ? `${ev.measurementId}|${hitSeq}|${ev.name}|${JSON.stringify(ev.params)}` : null;
+      const dup = key ? byKey.get(key) : undefined;
+      if (dup) { dup.sources = [...new Set([...dup.sources, ...h.sources])].sort(); continue; }
+      const oe: ObservedEvent = {
         ...ev,
         t: h.t,
         sources: [...h.sources].sort(),
-        onOrigin: !ev.pageUrl || stripHash(ev.pageUrl) === origin,
+        onOrigin: h.hookOrigin ?? h.netOrigin ?? true,
         ignored: cfg.ignoreEvents.includes(ev.name),
-      });
+      };
+      if (key) byKey.set(key, oe);
+      events.push(oe);
     }
   }
-  return { mode, error, navigations: s.state.navigations, events, dataLayer: s.state.dataLayer };
+  const rawHits = [...s.state.hits.values()].map((h) => ({ url: h.url, body: h.body, t: h.t, sources: [...h.sources].sort() }));
+  return { mode, error, rawHits, navigations: s.state.navigations, events, dataLayer: s.state.dataLayer };
 }
 
 /** 簡易ワーカープール */
