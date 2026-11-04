@@ -1,0 +1,13 @@
+url: http://localhost:4173/index.html
+whitelist: ./whitelist.yml
+output: ./report
+
+targets:
+  selector: "a, button, [role=button]"
+  exclude: []
+  max: 50
+
+waitAfterClickMs: 1500
+normalRuns: 2
+concurrency: 4
+blockSend: true

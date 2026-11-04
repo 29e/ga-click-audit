@@ -1,0 +1,151 @@
+import type { Whitelist } from './config.js';
+import type { ObservedEvent, RunResult, Target } from './runner.js';
+
+export type Level = 'ng' | 'warn' | 'info';
+export type Status = 'ok' | 'warn' | 'ng';
+
+export interface Issue {
+  level: Level;
+  code:
+    | 'lost_on_navigation'   // 遷移で欠損: 遷移停止モードでは送られるのに通常モードで落ちる
+    | 'not_on_network'       // 送信関数は呼ばれたが通信として出ていない
+    | 'unknown_event'        // ホワイトリストに無いイベント名
+    | 'missing_required'     // 必須パラメータ欠け
+    | 'unlisted_param'       // 登録外パラメータ
+    | 'invalid_value'        // 値の制約違反
+    | 'duplicate'            // 1クリックで同じイベントが複数回
+    | 'no_hit_gtm_click'     // gtm.click は出たが GA4 送信なし
+    | 'no_hit'               // gtm.click も GA4 送信もなし
+    | 'click_error';         // クリックできなかった
+  message: string;
+  event?: string;
+}
+
+export type ParamRole = 'required' | 'optional' | 'global' | 'unlisted';
+
+export interface ParamRow { name: string; value?: string | number; role: ParamRole; ok: boolean; note?: string }
+
+export interface EventCheck { event: ObservedEvent; known: boolean; rows: ParamRow[] }
+
+export interface TargetResult {
+  target: Target;
+  status: Status;
+  issues: Issue[];
+  /** 判定の基準にしたイベント（遷移停止モード＝送られるはずだった内容） */
+  checks: EventCheck[];
+  /** 判定外（ignoreEvents / 遷移先ページ由来） */
+  otherEvents: ObservedEvent[];
+  gtmClick: boolean;
+  navigations: string[];
+  runs: RunResult[];
+}
+
+const CLICK_EVENTS = new Set(['gtm.click', 'gtm.linkClick']);
+
+const relevant = (r: RunResult) => r.events.filter((e) => e.onOrigin && !e.ignored);
+
+function countByName(evs: ObservedEvent[]): Map<string, number> {
+  const m = new Map<string, number>();
+  for (const e of evs) m.set(e.name, (m.get(e.name) ?? 0) + 1);
+  return m;
+}
+
+export function checkEvent(ev: ObservedEvent, wl: Whitelist): { check: EventCheck; issues: Issue[] } {
+  const spec = wl.events[ev.name];
+  const issues: Issue[] = [];
+  if (!spec) {
+    issues.push({ level: 'ng', code: 'unknown_event', event: ev.name, message: `未登録のイベント名「${ev.name}」` });
+    const rows = Object.entries(ev.params).map(([name, value]) => ({ name, value, role: 'unlisted' as const, ok: false }));
+    return { check: { event: ev, known: false, rows }, issues };
+  }
+  const required = new Set(spec.required ?? []);
+  const optional = new Set(spec.optional ?? []);
+  const global = new Set(wl.globalParams ?? []);
+  const rows: ParamRow[] = [];
+  for (const [name, value] of Object.entries(ev.params)) {
+    const role: ParamRole = required.has(name) ? 'required' : optional.has(name) ? 'optional' : global.has(name) ? 'global' : 'unlisted';
+    let ok = role !== 'unlisted' || !!wl.allowUnlistedParams;
+    let note: string | undefined;
+    if (role === 'unlisted' && !wl.allowUnlistedParams) {
+      issues.push({ level: 'ng', code: 'unlisted_param', event: ev.name, message: `${ev.name}: 登録外のパラメータ「${name}」` });
+    }
+    const rule = spec.values?.[name];
+    if (rule) {
+      const s = String(value);
+      const valid = Array.isArray(rule) ? rule.map(String).includes(s) : new RegExp(rule.pattern).test(s);
+      if (!valid) {
+        ok = false;
+        note = Array.isArray(rule) ? `許可値: ${rule.join(', ')}` : `パターン: ${rule.pattern}`;
+        issues.push({ level: 'ng', code: 'invalid_value', event: ev.name, message: `${ev.name}: 「${name}」の値「${s}」が許可されていない（${note}）` });
+      }
+    }
+    rows.push({ name, value, role, ok, note });
+  }
+  for (const name of required) {
+    if (!(name in ev.params)) {
+      rows.push({ name, role: 'required', ok: false, note: '未送信' });
+      issues.push({ level: 'ng', code: 'missing_required', event: ev.name, message: `${ev.name}: 必須パラメータ「${name}」が無い` });
+    }
+  }
+  const order: Record<ParamRole, number> = { required: 0, optional: 1, global: 2, unlisted: 3 };
+  rows.sort((a, b) => order[a.role] - order[b.role] || a.name.localeCompare(b.name));
+  return { check: { event: ev, known: true, rows }, issues };
+}
+
+export function judge(target: Target, runs: RunResult[], wl: Whitelist): TargetResult {
+  const issues: Issue[] = [];
+  const hold = runs.find((r) => r.mode === 'hold');
+  const normals = runs.filter((r) => r.mode === 'normal' && !r.error);
+
+  for (const r of runs) {
+    if (r.error) issues.push({ level: 'warn', code: 'click_error', message: `${r.mode === 'hold' ? '遷移停止' : '通常'}モードでクリック失敗: ${r.error}` });
+  }
+
+  // 基準 = 遷移停止モードで観測した内容（失敗していたら通常モードの和集合で代用）
+  const base = hold && !hold.error ? relevant(hold) : normals.flatMap(relevant);
+  const baseCount = countByName(base);
+
+  // 遷移で欠損
+  for (const [name, expected] of baseCount) {
+    const lost = normals.filter((r) => (countByName(relevant(r)).get(name) ?? 0) < expected).length;
+    if (lost > 0) {
+      issues.push({
+        level: 'ng', code: 'lost_on_navigation', event: name,
+        message: `${name}: 通常モード ${normals.length} 回中 ${lost} 回で欠損（遷移停止モードでは送信される）→ 送信前にページが閉じている`,
+      });
+    }
+  }
+  // 送信関数は呼ばれたのに通信が出ていない
+  const hookOnly = new Set(normals.flatMap(relevant).filter((e) => !e.sources.includes('network')).map((e) => e.name));
+  for (const name of hookOnly) {
+    issues.push({ level: 'ng', code: 'not_on_network', event: name, message: `${name}: 送信処理は呼ばれたが通信として出ていない（ページ終了で破棄された可能性）` });
+  }
+  // 重複
+  for (const [name, n] of baseCount) {
+    if (n > 1) issues.push({ level: 'warn', code: 'duplicate', event: name, message: `${name}: 1クリックで ${n} 回送信` });
+  }
+
+  // パラメータ検査（同じ名前・同じ内容は1回だけ）
+  const checks: EventCheck[] = [];
+  const seen = new Set<string>();
+  for (const ev of base) {
+    const key = ev.name + JSON.stringify(ev.params);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const r = checkEvent(ev, wl);
+    checks.push(r.check);
+    issues.push(...r.issues);
+  }
+
+  const gtmClick = runs.some((r) => r.dataLayer.some((d) => CLICK_EVENTS.has(d.entry?.event)));
+  if (base.length === 0 && !issues.some((i) => i.code === 'click_error')) {
+    issues.push(gtmClick
+      ? { level: 'warn', code: 'no_hit_gtm_click', message: 'GA4送信なし（gtm.click は発生）→ タグ未設定かトリガー条件外' }
+      : { level: 'warn', code: 'no_hit', message: 'GA4送信なし・gtm.click もなし → GTMのクリックリスナーが動いていない' });
+  }
+
+  const otherEvents = (hold ?? runs[0])?.events.filter((e) => !e.onOrigin || e.ignored) ?? [];
+  const navigations = [...new Set(runs.flatMap((r) => r.navigations.map((n) => (n.popup ? `[別タブ] ${n.url}` : n.url))))];
+  const status: Status = issues.some((i) => i.level === 'ng') ? 'ng' : issues.some((i) => i.level === 'warn') ? 'warn' : 'ok';
+  return { target, status, issues, checks, otherEvents, gtmClick, navigations, runs };
+}

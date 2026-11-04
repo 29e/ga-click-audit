@@ -1,0 +1,19 @@
+# イベント名ごとに送ってよいパラメータを登録する
+# required: 必須 / optional: 任意 / values: 値の制約（候補リスト or 正規表現）
+globalParams: []          # 全イベント共通で許可するパラメータ（GTMの設定タグで付けるもの等）
+allowUnlistedParams: false
+
+events:
+  click_cta:
+    required: [cta_name]
+    optional: [section]
+    values:
+      cta_name: [download, favorite]
+  select_content:
+    required: [content_type, item_id]
+  share:
+    required: [method, content_type]
+  outbound_click:
+    required: [link_url]
+  view_more:
+    required: [section]
