@@ -10,6 +10,8 @@ import YAML from 'yaml';
 import { runAuditWith } from '../src/audit.js';
 import { resolveConfig, type Whitelist } from '../src/config.js';
 import { csvToRows, rowsToCsv, rowsToWhitelist, whitelistToRows } from '../src/whitelist-rows.js';
+import { contextOptionsFor, DEVICES } from '../src/devices.js';
+import { chromium } from 'playwright';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const site = path.join(root, 'demo', 'site');
@@ -73,6 +75,33 @@ try {
       config: resolveConfig({ url: 'http://127.0.0.1:4792/index.html', ...quick }), whitelist: wl, outputDir: path.join(out, 'auth-none'),
     }, { log: () => {} }), /Basic認証が必要/);
   });
+  await test('端末: PC / iPhone / Android で UA・画面幅・タッチが切り替わる', async () => {
+    const browser = await chromium.launch();
+    try {
+      const seen: Record<string, { ua: string; w: number; touch: number }> = {};
+      for (const d of DEVICES) {
+        const ctx = await browser.newContext(contextOptionsFor(resolveConfig({ url: 'http://127.0.0.1:4791/', device: d })));
+        const page = await ctx.newPage();
+        await page.goto('http://127.0.0.1:4791/index.html');
+        seen[d] = await page.evaluate('({ ua: navigator.userAgent, w: innerWidth, touch: navigator.maxTouchPoints })');
+        await ctx.close();
+      }
+      assert.match(seen.pc.ua, /Windows NT/); assert.doesNotMatch(seen.pc.ua, /Headless/); assert.equal(seen.pc.w, 1280); assert.equal(seen.pc.touch, 0);
+      assert.match(seen.iphone.ua, /iPhone/); assert.equal(seen.iphone.w, 393); assert.ok(seen.iphone.touch > 0);
+      assert.match(seen.android.ua, /Android/); assert.equal(seen.android.w, 412); assert.ok(seen.android.touch > 0);
+      const custom = contextOptionsFor(resolveConfig({ url: 'http://x/', device: 'iphone', userAgent: 'MyApp/1.0' }));
+      assert.equal(custom.userAgent, 'MyApp/1.0');
+    } finally { await browser.close(); }
+  });
+  for (const device of ['iphone', 'android'] as const) {
+    await test(`端末: ${device} でもクリックと判定が動く`, async () => {
+      const r = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4791/index.html', ...quick, device }), whitelist: wl, outputDir: path.join(out, device) }, { log: () => {} });
+      const byText = Object.fromEntries(r.results.map((x) => [x.target.text, x.status]));
+      assert.equal(byText['資料をダウンロード'], 'ok');
+      assert.equal(byText['シェア'], 'ng');
+      assert.equal(byText['詳細を見る'], 'ok');
+    });
+  }
   await test('CSV: 書き出し→読み込みでホワイトリストが一致（日本語の区分・BOMも可）', async () => {
     const rows = whitelistToRows(wl);
     assert.deepEqual(rowsToWhitelist(csvToRows(rowsToCsv(rows))).events, rowsToWhitelist(rows).events);

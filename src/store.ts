@@ -10,6 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AuditConfig, Whitelist } from './config.js';
 import type { AuditSummary } from './audit.js';
+import type { DeviceChoice } from './devices.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const DATA_DIR = process.env.GA_AUDIT_DATA ? path.resolve(process.env.GA_AUDIT_DATA) : path.join(ROOT, 'data');
@@ -42,6 +43,8 @@ export interface RunMeta {
   summary?: AuditSummary;
   browser?: string;
   usedWhitelist: boolean;
+  /** 端末（古い履歴には無い＝pc） */
+  device?: DeviceChoice;
 }
 
 export const newId = () => randomBytes(6).toString('hex');

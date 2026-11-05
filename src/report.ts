@@ -1,6 +1,7 @@
 import type { AuditConfig } from './config.js';
 import type { ParamRole, Status, TargetResult } from './judge.js';
 import type { ObservedEvent, RunResult } from './runner.js';
+import { DEVICE_LABEL } from './devices.js';
 
 const esc = (s: unknown) =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
@@ -121,7 +122,7 @@ export function renderReport(opts: {
 <body>
 <header>
   <h1>GAクリック監査レポート</h1>
-  <div class="small muted"><code>${esc(config.url)}</code> ・ ${opts.startedAt.toLocaleString('ja-JP')} ・ ${(opts.durationMs / 1000).toFixed(1)}秒 ・ 通常モード ${config.normalRuns} 回 + 遷移停止モード 1 回 / 要素${opts.observeOnly ? ' ・ <b>ホワイトリスト未指定（パラメータは観測のみ・照合なし）</b>' : ''}</div>
+  <div class="small muted"><code>${esc(config.url)}</code> ・ <b>${DEVICE_LABEL[config.device]}</b> ・ ${opts.startedAt.toLocaleString('ja-JP')} ・ ${(opts.durationMs / 1000).toFixed(1)}秒 ・ 通常モード ${config.normalRuns} 回 + 遷移停止モード 1 回 / 要素${opts.observeOnly ? ' ・ <b>ホワイトリスト未指定（パラメータは観測のみ・照合なし）</b>' : ''}</div>
   <div class="summary">
     <button class="filter on" data-f="all">すべて ${results.length}</button>
     <button class="filter" data-f="ng">NG ${count('ng')}</button>

@@ -2,6 +2,7 @@ import type { Browser, BrowserContext, Page, Route } from 'playwright';
 import type { AuditConfig } from './config.js';
 import { ENUMERATE_JS, FLUSH_JS, OVERLAY_JS, PAGE_SIZE_JS, UNFLUSH_JS, initScript } from './browser-scripts.js';
 import { parseCollect } from './collect.js';
+import { contextOptionsFor } from './devices.js';
 
 export interface Box { x: number; y: number; width: number; height: number }
 
@@ -65,7 +66,7 @@ const MARK_COLOR = '#e6194b';
 async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
   const basic = cfg.auth?.basic;
   const ctx: BrowserContext = await browser.newContext({
-    viewport: cfg.viewport,
+    ...contextOptionsFor(cfg),
     locale: cfg.locale,
     // Basic認証: 対象URLのオリジン（または指定したオリジン）にだけ認証情報を送る
     httpCredentials: basic ? { username: basic.username, password: basic.password, origin: basic.origin || new URL(cfg.url).origin } : undefined,
@@ -209,7 +210,7 @@ export async function snapshot(browser: Browser, cfg: AuditConfig): Promise<Snap
 
     const mark = (t: Target) => ({ ...t.box, label: `#${t.index}`, color: MARK_COLOR });
     await s.page.evaluate(`(${OVERLAY_JS})(${JSON.stringify({ marks: targets.map(mark) })})`);
-    const overview = await s.page.screenshot({ fullPage: true, type: 'jpeg', quality: 80 });
+    const overview = await s.page.screenshot({ fullPage: true, type: 'jpeg', quality: 80, scale: 'css' });
 
     const crops = new Map<number, Buffer>();
     const pad = 160;
@@ -222,7 +223,7 @@ export async function snapshot(browser: Browser, cfg: AuditConfig): Promise<Snap
         width: Math.min(pageSize.width - x, Math.ceil(t.box.width + pad * 2)),
         height: Math.min(pageSize.height - y, Math.ceil(t.box.height + pad * 2)),
       };
-      crops.set(t.index, await s.page.screenshot({ fullPage: true, clip, type: 'jpeg', quality: 85 }));
+      crops.set(t.index, await s.page.screenshot({ fullPage: true, clip, type: 'jpeg', quality: 85, scale: 'css' }));
     }
     await s.page.evaluate(`(${OVERLAY_JS})(null)`);
     return { targets, overview, crops, pageSize };

@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import YAML from 'yaml';
+import { isDevice, type DeviceChoice } from './devices.js';
 
 export interface AuditConfig {
   /** 監査するページのURL */
@@ -47,6 +48,10 @@ export interface AuditConfig {
   locale: string;
   headless: boolean;
   auth?: { basic?: BasicAuth };
+  /** 端末: pc / iphone / android（UA・画面サイズ・タッチを切り替える） */
+  device: DeviceChoice;
+  /** UAを直接指定したいとき（アプリ内Webview等）。端末のUAを上書きする */
+  userAgent?: string;
   /**
    * 使うブラウザ。auto: Playwright同梱のChromium → インストール済みChrome → Edge の順に試す
    * （npm の install スクリプトが止められて Chromium を落とせていない環境でも動くように）
@@ -96,6 +101,7 @@ const DEFAULTS: Omit<AuditConfig, 'url' | 'whitelist'> = {
   locale: 'ja-JP',
   headless: true,
   browser: 'auto',
+  device: 'pc',
 };
 
 export interface LoadedConfig {
@@ -118,6 +124,7 @@ export function resolveConfig(raw: Partial<AuditConfig>): AuditConfig {
     network: { ...DEFAULTS.network, ...(raw.network ?? {}) },
     viewport: { ...DEFAULTS.viewport, ...(raw.viewport ?? {}) },
   } as AuditConfig;
+  if (!isDevice(config.device)) throw new Error(`端末は pc / iphone / android のどれかにしてください: ${config.device}`);
   if (config.network.allowHosts && config.network.allowHosts.length === 0) config.network.allowHosts = undefined;
   const basic = config.auth?.basic;
   if (basic && !basic.username) config.auth = undefined;

@@ -9,6 +9,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 import { AuditCancelled, runAuditWith, type Phase } from './audit.js';
 import { resolveConfig, type Whitelist } from './config.js';
+import { isDevice, type DeviceChoice } from './devices.js';
 import { diffRuns, type RunResultsFile } from './diff.js';
 import {
   ROOT, DATA_DIR, deleteProject, getProject, getRunMeta, listProjects, listRuns, newId, readRunFile, runDir,
@@ -32,12 +33,14 @@ class HttpError extends Error {
 interface Live { phase: Phase; done: number; total: number; log: string[]; ctrl: AbortController }
 const live = new Map<string, Live>();
 
-async function startRun(project: Project, opts: { headed?: boolean; only?: number[] }): Promise<RunMeta> {
+async function startRun(project: Project, opts: { headed?: boolean; only?: number[]; device?: DeviceChoice }): Promise<RunMeta> {
   if (live.size) throw new HttpError(409, '別の監査を実行中です。終わるか中止してから実行してください');
-  const config = resolveConfig(project.config);
+  if (opts.device !== undefined && !isDevice(opts.device)) throw new HttpError(400, '端末は pc / iphone / android のどれかです');
+  // 実行時に端末を選んだらその回だけ切り替える
+  const config = resolveConfig({ ...project.config, ...(opts.device ? { device: opts.device } : {}) });
   const meta: RunMeta = {
     id: newId(), projectId: project.id, projectName: project.name, url: config.url,
-    startedAt: new Date().toISOString(), status: 'running', usedWhitelist: !!project.whitelist,
+    startedAt: new Date().toISOString(), status: 'running', usedWhitelist: !!project.whitelist, device: config.device,
   };
   await saveRunMeta(meta);
   const l: Live = { phase: 'starting', done: 0, total: 0, log: [], ctrl: new AbortController() };
@@ -226,7 +229,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     if (!pr) throw new HttpError(404, '設定が見つかりません');
     if (m === 'GET') return send(res, 200, (await listRuns(pr.id)).map(withLive));
     if (m === 'POST') {
-      const b = await body<{ headed?: boolean; only?: number[] }>(req);
+      const b = await body<{ headed?: boolean; only?: number[]; device?: DeviceChoice }>(req);
       try { return send(res, 201, await startRun(pr, b)); } catch (e: any) {
         if (e instanceof HttpError) throw e;
         throw new HttpError(400, e.message);
@@ -258,9 +261,11 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   if ((mm = p.match(/^\/api\/runs\/([a-f0-9]+)\/diff$/)) && m === 'GET') {
     const meta = await getRunMeta(mm[1]);
     if (!meta || meta.status !== 'done') throw new HttpError(404, '完了した実行ではありません');
-    const runs = (await listRuns(meta.projectId)).filter((r) => r.status === 'done');
+    // 比較相手は同じ端末での前回の実行
+    const dev = meta.device ?? 'pc';
+    const runs = (await listRuns(meta.projectId)).filter((r) => r.status === 'done' && (r.device ?? 'pc') === dev);
     const baseId = url.searchParams.get('base') ?? runs.find((r) => r.startedAt < meta.startedAt)?.id;
-    if (!baseId) return send(res, 200, { diff: null, message: 'この設定での前回の実行がありません' });
+    if (!baseId) return send(res, 200, { diff: null, message: 'この設定・この端末での前回の実行がありません' });
     const [a, b] = await Promise.all([readRunFile(baseId, 'results.json'), readRunFile(meta.id, 'results.json')]);
     return send(res, 200, { baseId, diff: diffRuns(JSON.parse(a) as RunResultsFile, JSON.parse(b) as RunResultsFile) });
   }

@@ -44,6 +44,8 @@ const fmtDur = (a, b) => {
   const s = Math.round((new Date(b) - new Date(a)) / 1000);
   return s >= 60 ? `${Math.floor(s / 60)}分${s % 60}秒` : `${s}秒`;
 };
+const DEVICE = { pc: 'PC', iphone: 'iPhone', android: 'Android' };
+const devOf = (r) => r.device || 'pc';
 const STATUS = { running: '実行中', done: '完了', error: 'エラー', cancelled: '中止' };
 const PHASE = { starting: 'ブラウザを起動中', snapshot: '対象ページを読み込み・撮影中', clicking: 'クリックして送信を記録中', report: 'レポート作成中', done: '完了' };
 const counts = (s) => (s ? h('span', { class: 'counts' },
@@ -109,6 +111,7 @@ async function projectsPage() {
       h('h3', {}, p.name),
       h('div', { class: 'url' }, p.config.url || ''),
       h('div', { class: 'row small', style: 'margin-top:8px' },
+        h('span', { class: 'badge running' }, DEVICE[p.config.device || 'pc']),
         p.config.auth && p.config.auth.basic ? h('span', { class: 'badge running' }, 'Basic認証') : null,
         h('span', { class: 'badge running' }, p.whitelistEnabled ? 'ホワイトリスト照合' : '観測のみ')),
       h('div', { class: 'small', style: 'margin-top:8px' },
@@ -169,6 +172,8 @@ function settingsTab(root, p) {
     flush: num(c.flushWaitMs ?? 1000, 0, 10000),
     ignore: h('input', { type: 'text', value: (c.ignoreEvents || ['page_view', 'user_engagement', 'session_start', 'first_visit', 'scroll']).join(', ') }),
     dl: h('input', { type: 'text', value: c.dataLayerName || 'dataLayer' }),
+    device: h('select', {}, Object.entries(DEVICE).map(([v, l]) => h('option', { value: v, selected: (c.device || 'pc') === v ? 'selected' : null }, l))),
+    ua: h('input', { type: 'text', value: c.userAgent || '', placeholder: '空なら端末に合わせたUA' }),
     vw: num((c.viewport && c.viewport.width) || 1280, 320, 3840),
     vh: num((c.viewport && c.viewport.height) || 800, 320, 3000),
     browser: h('select', {}, [['auto', '自動（同梱Chromium → Chrome → Edge）'], ['chrome', 'Google Chrome'], ['msedge', 'Microsoft Edge'], ['chromium', 'Chromium（Playwright同梱）']]
@@ -201,6 +206,8 @@ function settingsTab(root, p) {
       dataLayerName: f.dl.value.trim() || 'dataLayer',
       viewport: { width: Number(f.vw.value), height: Number(f.vh.value) },
       browser: f.browser.value,
+      device: f.device.value,
+      userAgent: f.ua.value.trim() || undefined,
       auth: f.authOn.checked ? { basic: { username: f.user.value.trim(), password: f.pass.value, origin: f.origin.value.trim() || undefined } } : undefined,
     };
     if (f.authOn.checked && !config.auth.basic.username) return toast('Basic認証のユーザー名を入れてください', true);
@@ -225,6 +232,7 @@ function settingsTab(root, p) {
       h('h2', {}, '対象ページ'),
       field('設定の名前', f.name),
       field('URL', f.url, 'クリックを確認したいページ。1つの設定で1ページです'),
+      field('端末', f.device, 'UA・画面サイズ・タッチ操作を切り替えます（iPhone も中身は Chrome のエンジンで、見え方を真似ています）。実行時にその回だけ切り替えることもできます'),
       h('label', { class: 'check', style: 'margin-bottom:8px' }, f.authOn, 'Basic認証を使う'),
       authBox,
       h('div', { class: 'muted small' }, 'パスワードはこのPCの data/ フォルダに保存されます（画面には表示しません）。data/ は共有しないでください。')),
@@ -251,7 +259,8 @@ function settingsTab(root, p) {
         field('判定から外すイベント（カンマ区切り）', f.ignore),
         field('dataLayer の変数名', f.dl),
         field('使うブラウザ', f.browser),
-        field('画面幅', f.vw), field('画面の高さ', f.vh))),
+        field('UAを直接指定（任意）', f.ua, 'アプリ内Webview等で特別なUAが要るとき。端末のUAを上書きします'),
+        field('画面幅（PCのみ）', f.vw), field('画面の高さ（PCのみ）', f.vh))),
     h('div', { class: 'row' },
       h('button', { class: 'primary', onclick: save }, p ? '保存' : '作成'),
       p ? h('button', { class: 'danger', onclick: del }, 'この設定を削除') : null));
@@ -318,7 +327,7 @@ async function whitelistTab(root, p) {
       URL.revokeObjectURL(a.href);
     } catch (e) { toast(e.message, true); }
   };
-  const runSel = h('select', {}, runs.map((r) => h('option', { value: r.id }, `${fmtDate(r.startedAt)}  ${r.summary ? `（${r.summary.targets}要素）` : ''}`)));
+  const runSel = h('select', {}, runs.map((r) => h('option', { value: r.id }, `${fmtDate(r.startedAt)}  ${DEVICE[devOf(r)]}  ${r.summary ? `（${r.summary.targets}要素）` : ''}`)));
   const addDraft = async () => {
     if (!runSel.value) return;
     try {
@@ -373,6 +382,8 @@ async function whitelistTab(root, p) {
 // ---------- 実行・履歴 ----------
 async function runsTab(root, p) {
   const headed = h('input', { type: 'checkbox' });
+  const defaultDev = p.config.device || 'pc';
+  const devSel = h('select', { style: 'width:auto' }, Object.entries(DEVICE).map(([v, l]) => h('option', { value: v, selected: v === defaultDev ? 'selected' : null }, v === defaultDev ? `${l}（設定どおり）` : l)));
   const only = h('input', { type: 'text', placeholder: '例: 1,3,5（空ならすべて）' });
   const runBtn = h('button', { class: 'primary' }, '▶ 監査を実行');
   const livePanel = h('div');
@@ -382,7 +393,7 @@ async function runsTab(root, p) {
     const nums = only.value.split(/[,\s]+/).map(Number).filter((n) => Number.isInteger(n) && n > 0);
     runBtn.disabled = true;
     try {
-      await api('POST', `/api/projects/${p.id}/runs`, { headed: headed.checked, only: nums.length ? nums : undefined });
+      await api('POST', `/api/projects/${p.id}/runs`, { headed: headed.checked, only: nums.length ? nums : undefined, device: devSel.value });
       toast('監査を開始しました');
       await refresh();
     } catch (e) { toast(e.message, true); runBtn.disabled = false; }
@@ -402,6 +413,7 @@ async function runsTab(root, p) {
     h('div', { class: 'card' },
       h('div', { class: 'spread' },
         h('div', { class: 'row' }, runBtn,
+          h('label', { class: 'row small' }, '端末', devSel),
           h('label', { class: 'check small' }, headed, 'ブラウザを表示して実行'),
           h('div', { class: 'row small' }, '番号で絞る', h('div', { style: 'width:200px' }, only))),
         h('a', { href: `#/p/${p.id}/settings`, class: 'small' }, '設定を変える')),
@@ -429,12 +441,13 @@ function historyView(runs, refresh) {
   return h('div', { class: 'card' },
     h('h2', {}, '実行履歴'),
     h('div', { class: 'table-wrap' }, h('table', {},
-      h('thead', {}, h('tr', {}, ['開始', '状態', '結果', '要素数', '所要時間', ''].map((t) => h('th', {}, t)))),
+      h('thead', {}, h('tr', {}, ['開始', '端末', '状態', '結果', '要素数', '所要時間', ''].map((t) => h('th', {}, t)))),
       h('tbody', {}, runs.map((r) => {
-        const hasPrev = done.some((x) => x.startedAt < r.startedAt);
+        const hasPrev = done.some((x) => x.startedAt < r.startedAt && devOf(x) === devOf(r));
         return [
           h('tr', {},
             h('td', {}, fmtDate(r.startedAt)),
+            h('td', {}, DEVICE[devOf(r)]),
             h('td', {}, h('span', { class: `badge ${r.status}` }, STATUS[r.status]), r.usedWhitelist ? '' : h('span', { class: 'muted small' }, ' 観測のみ')),
             h('td', {}, counts(r.summary)),
             h('td', {}, r.summary ? r.summary.targets : ''),
@@ -446,7 +459,7 @@ function historyView(runs, refresh) {
                 if (!confirm('この実行結果を削除しますか？')) return;
                 try { await api('DELETE', `/api/runs/${r.id}`); refresh(); } catch (e) { toast(e.message, true); }
               } }, '削除') : null)),
-          r.error ? h('tr', {}, h('td', { colspan: 6 }, h('div', { class: 'error-box' }, r.error))) : null,
+          r.error ? h('tr', {}, h('td', { colspan: 7 }, h('div', { class: 'error-box' }, r.error))) : null,
         ];
       })))));
 }
@@ -456,7 +469,7 @@ async function diffPage(runId) {
   const meta = await api('GET', `/api/runs/${runId}`);
   const res = await api('GET', `/api/runs/${runId}/diff`);
   $app.append(h('div', { class: 'small' }, h('a', { href: `#/p/${meta.projectId}/runs` }, `← ${meta.projectName}`)));
-  $app.append(h('h1', {}, '前回との比較'));
+  $app.append(h('h1', {}, `前回との比較（${DEVICE[devOf(meta)]}）`));
   if (!res.diff) { $app.append(h('div', { class: 'card empty' }, res.message)); return; }
   const d = res.diff;
   $app.append(h('div', { class: 'card' },
