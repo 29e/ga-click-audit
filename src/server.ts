@@ -231,14 +231,39 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
 
   if (p === '/' || p === '/index.html') return sendFile(res, UI_DIR, 'index.html');
   if (p.startsWith('/ui/')) return sendFile(res, UI_DIR, p.slice(4));
-  if ((mm = p.match(/^\/runs\/([a-f0-9]+)\/report$/))) return sendFile(res, runDir(mm[1]), 'index.html');
+  if ((mm = p.match(/^\/runs\/([a-f0-9]+)\/report$/))) {
+    const meta = await getRunMeta(mm[1]);
+    let html: string;
+    try { html = await readFile(path.join(runDir(mm[1]), 'index.html'), 'utf8'); } catch { throw new HttpError(404, 'レポートがありません'); }
+    // 管理画面の外（新しいタブ）で開いたときは、ホーム・設定・この実行へ戻るバーを付ける。埋め込み表示（?embed=1）では付けない
+    if (url.searchParams.get('embed') !== '1') {
+      const esc = (v: string) => v.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
+      const bar = `<nav style="display:flex;gap:16px;align-items:center;padding:8px 24px;background:#12161f;color:#c8cdd6;font:13px -apple-system,'Segoe UI','Hiragino Sans',Meiryo,sans-serif">`
+        + `<a href="/#/" style="color:#fff;font-weight:700;text-decoration:none">← ホーム</a>`
+        + (meta ? `<a href="/#/p/${meta.projectId}" style="color:#c8cdd6;text-decoration:none">${esc(meta.projectName)}</a>`
+          + `<a href="/#/run/${meta.id}" style="color:#c8cdd6;text-decoration:none">この実行を管理画面で開く</a>` : '')
+        + `<span style="margin-left:auto;opacity:.6">GA Click Audit</span></nav>`;
+      html = html.replace(/<body>/, `<body>${bar}`);
+    } else {
+      // 管理画面に埋め込むときは、見出しと日時（外側の見出しと重複）を隠して絞り込みだけ残す
+      html = html.replace('</head>', '<style>header h1, header > .small { display: none } header { padding-top: 10px }</style></head>');
+    }
+    return send(res, 200, html, 'text/html; charset=utf-8');
+  }
 
   // ---- API ----
-  if (p === '/api/status' && m === 'GET') return send(res, 200, { dataDir: DATA_DIR, running: [...live.keys()][0] ?? null, platform: process.platform });
+  if (p === '/api/status' && m === 'GET') {
+    const id = [...live.keys()][0];
+    const meta = id ? await getRunMeta(id) : null;
+    return send(res, 200, { dataDir: DATA_DIR, running: meta ? withLive(meta) : null, platform: process.platform });
+  }
 
   if (p === '/api/projects' && m === 'GET') {
     const [projects, runs] = await Promise.all([listProjects(), listRuns()]);
-    return send(res, 200, projects.map((pr) => ({ ...publicProject(pr), lastRun: runs.find((r) => r.projectId === pr.id) ?? null })));
+    return send(res, 200, projects.map((pr) => {
+      const mine = runs.filter((r) => r.projectId === pr.id);
+      return { ...publicProject(pr), lastRun: mine[0] ? withLive(mine[0]) : null, recentRuns: mine.slice(0, 12).reverse() };
+    }));
   }
   if (p === '/api/projects' && m === 'POST') {
     const b = await body<{ name?: string; config?: ProjectConfig; demo?: boolean }>(req);

@@ -4,14 +4,21 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GA Click Audit</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='none' stroke='%232f6fdf' stroke-width='2'/%3E%3Ccircle cx='8' cy='8' r='2' fill='%232f6fdf'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/ui/style.css">
 </head>
 <body>
-<header class="topbar">
-  <a href="#/" class="brand"><span class="logo" aria-hidden="true">◎</span> GA Click Audit</a>
-  <span class="muted small" id="running-indicator"></span>
-</header>
-<main id="app" class="container"></main>
+<div class="shell">
+  <aside class="sidebar" id="sidebar" aria-label="メニュー"></aside>
+  <div class="main">
+    <div class="mobilebar">
+      <button class="btn ghost" id="menu-btn" aria-label="メニューを開く">☰</button>
+      <a href="#/" class="brand-sm">GA Click Audit</a>
+    </div>
+    <div id="running-banner"></div>
+    <main id="app"></main>
+  </div>
+</div>
 <div id="toast" role="status" aria-live="polite"></div>
 <script type="module" src="/ui/app.js"></script>
 </body>
