@@ -4,10 +4,13 @@
   "description": "Click every UI element, capture the GA4 events GTM sends, check them against a whitelist and report with marked screenshots",
   "main": "dist/audit.js",
   "scripts": {
+    "start": "tsx src/server.ts",
+    "setup": "npm install && npx playwright install chromium",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "demo": "tsx demo/run.ts",
-    "audit": "tsx src/cli.ts"
+    "audit": "tsx src/cli.ts",
+    "test": "tsx test/smoke.ts"
   },
   "keywords": [
     "ga4",
@@ -32,7 +35,9 @@
     "ga-click-audit": "dist/cli.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "ui",
+    "demo"
   ],
   "engines": {
     "node": ">=20"

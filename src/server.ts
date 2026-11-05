@@ -1,0 +1,315 @@
+/**
+ * 管理画面のサーバー。`npm start` で起動し、既定ブラウザで http://127.0.0.1:4780/ を開く。
+ * 自分のPC（127.0.0.1）からしか接続できない。
+ */
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { readFile, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import path from 'node:path';
+import YAML from 'yaml';
+import { AuditCancelled, runAuditWith, type Phase } from './audit.js';
+import { resolveConfig, type Whitelist } from './config.js';
+import { diffRuns, type RunResultsFile } from './diff.js';
+import {
+  ROOT, DATA_DIR, deleteProject, getProject, getRunMeta, listProjects, listRuns, newId, readRunFile, runDir,
+  saveProject, saveRunMeta, type Project, type ProjectConfig, type RunMeta,
+} from './store.js';
+import { csvToRows, mergeRows, rowsToCsv, rowsToWhitelist, whitelistToRows, type WhitelistRow } from './whitelist-rows.js';
+import { rm } from 'node:fs/promises';
+
+const HOST = '127.0.0.1';
+const BASE_PORT = Number(process.env.PORT ?? 4780);
+const UI_DIR = path.join(ROOT, 'ui');
+const DEMO_DIR = path.join(ROOT, 'demo', 'site');
+let port = BASE_PORT;
+
+class HttpError extends Error {
+  constructor(public status: number, message: string) { super(message); }
+}
+
+// ---------------- 実行中の監査 ----------------
+
+interface Live { phase: Phase; done: number; total: number; log: string[]; ctrl: AbortController }
+const live = new Map<string, Live>();
+
+async function startRun(project: Project, opts: { headed?: boolean; only?: number[] }): Promise<RunMeta> {
+  if (live.size) throw new HttpError(409, '別の監査を実行中です。終わるか中止してから実行してください');
+  const config = resolveConfig(project.config);
+  const meta: RunMeta = {
+    id: newId(), projectId: project.id, projectName: project.name, url: config.url,
+    startedAt: new Date().toISOString(), status: 'running', usedWhitelist: !!project.whitelist,
+  };
+  await saveRunMeta(meta);
+  const l: Live = { phase: 'starting', done: 0, total: 0, log: [], ctrl: new AbortController() };
+  live.set(meta.id, l);
+  const log = (m: string) => { l.log.push(`${new Date().toLocaleTimeString('ja-JP')} ${m}`); if (l.log.length > 500) l.log.shift(); };
+  (async () => {
+    try {
+      const out = await runAuditWith(
+        { config, whitelist: project.whitelist, outputDir: runDir(meta.id) },
+        { headed: opts.headed, only: opts.only, log, signal: l.ctrl.signal, onProgress: (p) => Object.assign(l, p) },
+      );
+      meta.status = 'done';
+      meta.summary = out.summary;
+      meta.browser = out.browserLabel;
+    } catch (e: any) {
+      meta.status = e instanceof AuditCancelled ? 'cancelled' : 'error';
+      meta.error = String(e?.message ?? e);
+      log(meta.status === 'cancelled' ? '中止しました' : `エラー: ${meta.error}`);
+    } finally {
+      meta.finishedAt = new Date().toISOString();
+      await saveRunMeta(meta).catch(() => {});
+      await writeFile(path.join(runDir(meta.id), 'log.txt'), l.log.join('\n')).catch(() => {});
+      live.delete(meta.id);
+    }
+  })();
+  return meta;
+}
+
+const withLive = (m: RunMeta) => {
+  const l = live.get(m.id);
+  return l ? { ...m, progress: { phase: l.phase, done: l.done, total: l.total }, log: l.log.slice(-200) } : m;
+};
+
+// ---------------- プロジェクト（パスワードは画面に返さない） ----------------
+
+function publicProject(p: Project) {
+  const basic = p.config.auth?.basic;
+  return {
+    ...p,
+    whitelist: undefined,
+    whitelistEnabled: !!p.whitelist,
+    config: { ...p.config, auth: basic ? { basic: { ...basic, password: '' } } : undefined },
+    passwordSet: !!basic?.password,
+  };
+}
+
+function mergeConfig(prev: ProjectConfig | undefined, next: ProjectConfig): ProjectConfig {
+  const basic = next.auth?.basic;
+  // パスワード欄が空なら前の値を残す（画面には返していないため）
+  if (basic && !basic.password && prev?.auth?.basic?.password) basic.password = prev.auth.basic.password;
+  resolveConfig(next); // 検証だけ
+  return next;
+}
+
+async function demoProject(): Promise<Project> {
+  const wl = YAML.parse(await readFile(path.join(ROOT, 'demo', 'whitelist.yml'), 'utf8')) as Whitelist;
+  const now = new Date().toISOString();
+  return {
+    id: newId(), name: 'デモサイト', createdAt: now, updatedAt: now, whitelist: wl,
+    config: { url: `http://${HOST}:${port}/demo-site/index.html`, normalRuns: 2, waitAfterClickMs: 1500, concurrency: 4 },
+  };
+}
+
+// ---------------- HTTP ----------------
+
+async function body<T>(req: IncomingMessage): Promise<T> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) {
+    size += (c as Buffer).length;
+    if (size > 10 * 1024 * 1024) throw new HttpError(413, 'データが大きすぎます');
+    chunks.push(c as Buffer);
+  }
+  if (!chunks.length) return {} as T;
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) as T; } catch { throw new HttpError(400, 'JSONが不正です'); }
+}
+
+function send(res: ServerResponse, status: number, data: unknown, type = 'application/json; charset=utf-8') {
+  const buf = typeof data === 'string' || Buffer.isBuffer(data) ? data : JSON.stringify(data);
+  res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+  res.end(buf);
+}
+
+const TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml', '.json': 'application/json; charset=utf-8',
+};
+async function sendFile(res: ServerResponse, base: string, rel: string) {
+  const file = path.join(base, path.normalize(rel).replace(/^([/\\])+/, ''));
+  if (!file.startsWith(base + path.sep) && file !== base) throw new HttpError(403, 'forbidden');
+  let data: Buffer;
+  try { data = await readFile(file); } catch { throw new HttpError(404, 'ファイルがありません'); }
+  send(res, 200, data, TYPES[path.extname(file)] ?? 'application/octet-stream');
+}
+
+/** DNSリバインディング・他サイトからの操作を防ぐ */
+function guard(req: IncomingMessage) {
+  const host = req.headers.host ?? '';
+  if (host !== `${HOST}:${port}` && host !== `localhost:${port}`) throw new HttpError(403, 'このサーバーには 127.0.0.1 から接続してください');
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    const origin = req.headers.origin;
+    if (origin && origin !== `http://${HOST}:${port}` && origin !== `http://localhost:${port}`) throw new HttpError(403, '他のサイトからの操作は受け付けません');
+    if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) throw new HttpError(415, 'application/json で送ってください');
+  }
+}
+
+async function handle(req: IncomingMessage, res: ServerResponse) {
+  const url = new URL(req.url ?? '/', `http://${HOST}:${port}`);
+  const p = url.pathname;
+  const m = req.method ?? 'GET';
+  let mm: RegExpMatchArray | null;
+
+  // デモサイト（Playwright から開く。GA4 送信先のダミーも兼ねる）
+  if (p.startsWith('/demo-site/')) {
+    if (p.endsWith('/collect')) return send(res, 204, '');
+    return sendFile(res, DEMO_DIR, p.slice('/demo-site/'.length) || 'index.html');
+  }
+  if (p.endsWith('/g/collect')) return send(res, 204, '');
+
+  guard(req);
+
+  if (p === '/' || p === '/index.html') return sendFile(res, UI_DIR, 'index.html');
+  if (p.startsWith('/ui/')) return sendFile(res, UI_DIR, p.slice(4));
+  if ((mm = p.match(/^\/runs\/([a-f0-9]+)\/report$/))) return sendFile(res, runDir(mm[1]), 'index.html');
+
+  // ---- API ----
+  if (p === '/api/status' && m === 'GET') return send(res, 200, { dataDir: DATA_DIR, running: [...live.keys()][0] ?? null, platform: process.platform });
+
+  if (p === '/api/projects' && m === 'GET') {
+    const [projects, runs] = await Promise.all([listProjects(), listRuns()]);
+    return send(res, 200, projects.map((pr) => ({ ...publicProject(pr), lastRun: runs.find((r) => r.projectId === pr.id) ?? null })));
+  }
+  if (p === '/api/projects' && m === 'POST') {
+    const b = await body<{ name?: string; config?: ProjectConfig; demo?: boolean }>(req);
+    const now = new Date().toISOString();
+    const pr: Project = b.demo ? await demoProject() : {
+      id: newId(), name: (b.name ?? '').trim() || '名前なし', createdAt: now, updatedAt: now, whitelist: null,
+      config: mergeConfig(undefined, b.config ?? {}),
+    };
+    await saveProject(pr);
+    return send(res, 201, publicProject(pr));
+  }
+  if ((mm = p.match(/^\/api\/projects\/([a-f0-9]+)$/))) {
+    const pr = await getProject(mm[1]);
+    if (!pr) throw new HttpError(404, '設定が見つかりません');
+    if (m === 'GET') return send(res, 200, publicProject(pr));
+    if (m === 'PUT') {
+      const b = await body<{ name?: string; config: ProjectConfig }>(req);
+      pr.name = (b.name ?? pr.name).trim() || pr.name;
+      pr.config = mergeConfig(pr.config, b.config ?? {});
+      pr.updatedAt = new Date().toISOString();
+      await saveProject(pr);
+      return send(res, 200, publicProject(pr));
+    }
+    if (m === 'DELETE') {
+      if ([...live.keys()].length) throw new HttpError(409, '監査の実行中は削除できません');
+      await deleteProject(pr.id);
+      return send(res, 200, { ok: true });
+    }
+  }
+  if ((mm = p.match(/^\/api\/projects\/([a-f0-9]+)\/whitelist$/))) {
+    const pr = await getProject(mm[1]);
+    if (!pr) throw new HttpError(404, '設定が見つかりません');
+    if (m === 'GET') return send(res, 200, { enabled: !!pr.whitelist, allowUnlistedParams: !!pr.whitelist?.allowUnlistedParams, rows: whitelistToRows(pr.whitelist) });
+    if (m === 'PUT') {
+      const b = await body<{ enabled: boolean; allowUnlistedParams?: boolean; rows: WhitelistRow[] }>(req);
+      pr.whitelist = b.enabled ? rowsToWhitelist(b.rows ?? [], !!b.allowUnlistedParams) : null;
+      pr.updatedAt = new Date().toISOString();
+      await saveProject(pr);
+      return send(res, 200, { enabled: !!pr.whitelist, allowUnlistedParams: !!pr.whitelist?.allowUnlistedParams, rows: whitelistToRows(pr.whitelist) });
+    }
+  }
+  if (p === '/api/whitelist/csv-parse' && m === 'POST') {
+    const b = await body<{ csv: string; base?: WhitelistRow[]; mode?: 'replace' | 'merge' }>(req);
+    let rows: WhitelistRow[];
+    try { rows = csvToRows(b.csv ?? ''); } catch (e: any) { throw new HttpError(400, e.message); }
+    return send(res, 200, { rows: b.mode === 'merge' ? mergeRows(b.base ?? [], rows) : rows, imported: rows.length });
+  }
+  if (p === '/api/whitelist/csv-export' && m === 'POST') {
+    const b = await body<{ rows: WhitelistRow[] }>(req);
+    return send(res, 200, rowsToCsv(b.rows ?? []), 'text/csv; charset=utf-8');
+  }
+
+  if ((mm = p.match(/^\/api\/projects\/([a-f0-9]+)\/runs$/))) {
+    const pr = await getProject(mm[1]);
+    if (!pr) throw new HttpError(404, '設定が見つかりません');
+    if (m === 'GET') return send(res, 200, (await listRuns(pr.id)).map(withLive));
+    if (m === 'POST') {
+      const b = await body<{ headed?: boolean; only?: number[] }>(req);
+      try { return send(res, 201, await startRun(pr, b)); } catch (e: any) {
+        if (e instanceof HttpError) throw e;
+        throw new HttpError(400, e.message);
+      }
+    }
+  }
+  if ((mm = p.match(/^\/api\/runs\/([a-f0-9]+)$/))) {
+    const meta = await getRunMeta(mm[1]);
+    if (!meta) throw new HttpError(404, '実行履歴が見つかりません');
+    if (m === 'GET') {
+      let log: string[] | undefined;
+      if (!live.has(meta.id)) log = (await readFile(path.join(runDir(meta.id), 'log.txt'), 'utf8').catch(() => '')).split('\n').filter(Boolean);
+      return send(res, 200, { ...withLive(meta), ...(log ? { log } : {}) });
+    }
+    if (m === 'DELETE') {
+      if (live.has(meta.id)) throw new HttpError(409, '実行中は削除できません。先に中止してください');
+      await rm(runDir(meta.id), { recursive: true, force: true });
+      return send(res, 200, { ok: true });
+    }
+  }
+  if ((mm = p.match(/^\/api\/runs\/([a-f0-9]+)\/cancel$/)) && m === 'POST') {
+    live.get(mm[1])?.ctrl.abort();
+    return send(res, 200, { ok: true });
+  }
+  if ((mm = p.match(/^\/api\/runs\/([a-f0-9]+)\/draft-rows$/)) && m === 'GET') {
+    const draft = YAML.parse(await readRunFile(mm[1], 'whitelist.draft.yml').catch(() => { throw new HttpError(404, 'この実行には下書きがありません'); })) as Whitelist;
+    return send(res, 200, { rows: whitelistToRows(draft) });
+  }
+  if ((mm = p.match(/^\/api\/runs\/([a-f0-9]+)\/diff$/)) && m === 'GET') {
+    const meta = await getRunMeta(mm[1]);
+    if (!meta || meta.status !== 'done') throw new HttpError(404, '完了した実行ではありません');
+    const runs = (await listRuns(meta.projectId)).filter((r) => r.status === 'done');
+    const baseId = url.searchParams.get('base') ?? runs.find((r) => r.startedAt < meta.startedAt)?.id;
+    if (!baseId) return send(res, 200, { diff: null, message: 'この設定での前回の実行がありません' });
+    const [a, b] = await Promise.all([readRunFile(baseId, 'results.json'), readRunFile(meta.id, 'results.json')]);
+    return send(res, 200, { baseId, diff: diffRuns(JSON.parse(a) as RunResultsFile, JSON.parse(b) as RunResultsFile) });
+  }
+
+  throw new HttpError(404, 'ページがありません');
+}
+
+function openBrowser(u: string) {
+  if (process.env.GA_AUDIT_NO_OPEN) return;
+  // Windows は explorer に URL を渡すと既定ブラウザで開く（cmd の start は & などの扱いが面倒）
+  const [cmd, args] = process.platform === 'win32' ? ['explorer.exe', [u]]
+    : process.platform === 'darwin' ? ['open', [u]] : ['xdg-open', [u]];
+  try { spawn(cmd, args as string[], { stdio: 'ignore', detached: true }).unref(); } catch { /* 開けなくても URL は表示している */ }
+}
+
+async function recoverStaleRuns() {
+  for (const r of await listRuns()) {
+    if (r.status === 'running') {
+      r.status = 'error';
+      r.error = '管理画面のサーバーが途中で終了したため中断されました';
+      r.finishedAt = r.finishedAt ?? new Date().toISOString();
+      await saveRunMeta(r);
+    }
+  }
+}
+
+async function main() {
+  await recoverStaleRuns();
+  const server = createServer((req, res) => {
+    handle(req, res).catch((e: any) => {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      if (!res.headersSent) send(res, status, { error: String(e?.message ?? e) });
+      else res.end();
+    });
+  });
+  for (let i = 0; i < 10; i++) {
+    port = BASE_PORT + i;
+    const ok = await new Promise<boolean>((resolve) => {
+      server.once('error', (e: any) => resolve(e.code === 'EADDRINUSE' ? false : (() => { throw e; })()));
+      server.listen(port, HOST, () => resolve(true));
+    });
+    if (ok) break;
+    if (i === 9) throw new Error(`ポート ${BASE_PORT}〜${port} がすべて使用中です`);
+  }
+  const u = `http://${HOST}:${port}/`;
+  console.log(`\nGA Click Audit の管理画面: ${u}\n（終了するには Ctrl+C）\n`);
+  console.log(`データの保存先: ${DATA_DIR}`);
+  openBrowser(u);
+}
+
+main().catch((e) => { console.error(e); process.exit(1); });

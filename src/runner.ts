@@ -63,7 +63,13 @@ const MARK_COLOR = '#e6194b';
  * 監視は page ではなく context に付けるので、遷移や別タブをまたいでも記録が消えない。
  */
 async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
-  const ctx: BrowserContext = await browser.newContext({ viewport: cfg.viewport, locale: cfg.locale });
+  const basic = cfg.auth?.basic;
+  const ctx: BrowserContext = await browser.newContext({
+    viewport: cfg.viewport,
+    locale: cfg.locale,
+    // Basic認証: 対象URLのオリジン（または指定したオリジン）にだけ認証情報を送る
+    httpCredentials: basic ? { username: basic.username, password: basic.password, origin: basic.origin || new URL(cfg.url).origin } : undefined,
+  });
   const state = {
     recording: false,
     clickAt: 0,
@@ -104,7 +110,8 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
   });
   await ctx.addInitScript({ content: initScript({ patterns: cfg.collect.pathPatterns, dataLayerName: cfg.dataLayerName }) });
 
-  const allowHosts = cfg.network.allowHosts;
+  // 対象ページ自身のホストは常に許可する
+  const allowHosts = cfg.network.allowHosts ? [...cfg.network.allowHosts, new URL(cfg.url).hostname] : undefined;
   const isAllowedHost = (u: string) => {
     if (!allowHosts) return true;
     let host: string;
@@ -168,8 +175,17 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
   return { ctx, page, state, close };
 }
 
+export class PageLoadError extends Error {}
+
 async function gotoAndSettle(page: Page, cfg: AuditConfig) {
-  await page.goto(cfg.url, { waitUntil: 'load', timeout: 30_000 });
+  const res = await page.goto(cfg.url, { waitUntil: 'load', timeout: 30_000 });
+  const status = res?.status() ?? 0;
+  if (status === 401) {
+    throw new PageLoadError(cfg.auth?.basic
+      ? 'Basic認証に失敗しました（401）。ユーザー名・パスワード・送信先オリジンを確認してください'
+      : 'このページはBasic認証が必要です（401）。設定で認証情報を入れてください');
+  }
+  if (status >= 400) throw new PageLoadError(`ページを開けませんでした（HTTP ${status}）: ${cfg.url}`);
   await page.waitForTimeout(cfg.settleMs);
 }
 

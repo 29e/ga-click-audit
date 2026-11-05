@@ -2,7 +2,52 @@
 
 ページ上のクリックできる要素を1つずつ自動でクリックし、**GTM経由で送られたGA4イベント**を捕まえて**ホワイトリストと照合**します。結果は、クリック箇所に印を付けたキャプチャ付きのHTMLレポートで出力します。
 
-手動のログ確認（DevToolsでクリック→Networkを目視）を置き換えるためのツールです。
+手動のログ確認（DevToolsでクリック→Networkを目視）を置き換えるためのツールです。Windows / Mac で動き、ブラウザの管理画面から操作します。
+
+## はじめかた
+
+必要なもの: [Node.js](https://nodejs.org/ja) 20 以上（LTS版を推奨）と Git。Windows でも Mac でも手順は同じです。
+
+```bash
+git clone <このリポジトリのURL>
+cd ga-click-audit
+npm install
+npm start
+```
+
+`npm start` でブラウザに管理画面（http://127.0.0.1:4780/）が開きます。終了するときはターミナルで `Ctrl+C`。
+
+- まずは管理画面の「デモを追加」→「監査を実行」で、同梱のデモサイトで一通りの動きを確認できます
+- クリック操作に使うブラウザは、Playwright同梱のChromium → インストール済みのChrome → Edge の順に自動で探します。どれも無いと言われたら `npx playwright install chromium` を実行してください（Windows は Edge が標準で入っているので通常は不要）
+- ポート 4780 が使用中なら 4781 以降を自動で使います。固定したいときは環境変数 `PORT` を指定
+
+### 管理画面でできること
+
+| 画面 | 内容 |
+|---|---|
+| 設定 | 対象URL、**Basic認証**、クリック対象・除外のセレクタ、通信を許可するホスト（広告遮断）、待ち時間など。ページごとに複数保存できます |
+| ホワイトリスト | 表で編集。CSVの取り込み（置き換え／追加）とダウンロード、実行結果から作った下書きの追加。照合をオフにすると観測のみ |
+| 実行・履歴 | 実行ボタン、進み具合とログ、中止。過去の実行の一覧とレポート |
+| 前回と比較 | 前回の実行から、出なくなったイベント・増えた／消えたパラメータ・結果が変わった要素 |
+
+### データの保存先
+
+設定・ホワイトリスト・実行結果は、このフォルダの `data/`（git管理外）に保存されます。**Basic認証のパスワードもここに平文で入る**ので、`data/` は共有・コミットしないでください。別の場所に置きたいときは環境変数 `GA_AUDIT_DATA` で指定できます。
+
+管理画面のサーバーは自分のPC（127.0.0.1）からしか接続できず、他のWebサイトからの操作も受け付けません。
+
+### ホワイトリストのCSV
+
+| event | param | kind | values |
+|---|---|---|---|
+| click_cta | cta_name | required | download\|favorite |
+| click_cta | section | optional | |
+| outbound_click | link_url | required | /^https:\/\// |
+| * | page_type | global | |
+
+- `kind`: `required`（必須）/ `optional`（任意）/ `global`（全イベント共通。event は `*`）。日本語の「必須／任意／共通」でも可
+- `values`: 許可する値を `|` 区切り、または `/正規表現/`。空なら値は問わない
+- 見出しは `イベント名, パラメータ, 区分, 許可値` でも可。文字コードは UTF-8 と Shift_JIS（Excel の既定）のどちらでも読めます
 
 ## できること
 
@@ -48,24 +93,17 @@ gtag はイベントを数秒ためてから1回のPOSTにまとめて送りま�
 
 `dataLayer.push` は差し替えず、配列の増えた分を短い間隔で読むだけにしています。GTMコンテナが複数ある場合、各コンテナが `push` を順に包むため、外から `push` に手を入れると処理の連鎖を壊すためです。
 
-## 使い方
+## コマンドラインで使う（CI向け）
+
+管理画面を使わず、YAMLの設定ファイルで実行することもできます。
 
 ```bash
-npm install
-npx playwright install chromium
 npm run audit -- path/to/audit.yml          # --headed でブラウザ表示 / --only 3,5 で対象を絞る
+npm run demo                                 # 同梱デモサイトで実行 → demo/report/index.html
+npm test                                     # 動作確認（デモの判定・Basic認証・CSV）
 ```
 
-レポートは `output` に `index.html`（画像埋め込みの単体HTML）と `results.json` で出ます。NGが1件でもあると終了コード1になります（CIで使えます）。
-
-### デモ
-
-同梱のデモサイト（GTMもどき）で一通りの判定を確認できます。
-
-```bash
-npm run demo
-open demo/report/index.html
-```
+レポートは `output` に `index.html`（画像埋め込みの単体HTML）と `results.json` で出ます。NGが1件でもあると終了コード1になります。
 
 ## 設定ファイル（audit.yml）
 
@@ -94,6 +132,13 @@ concurrency: 4
 blockSend: true                          # GA4への送信を止める
 ignoreEvents: [page_view, user_engagement, session_start, first_visit, scroll]
 viewport: { width: 1280, height: 800 }
+browser: auto                            # auto / chromium / chrome / msedge
+
+auth:                                    # Basic認証（パスワードは環境変数で渡す）
+  basic:
+    username: ${GA_AUDIT_USER}
+    password: ${GA_AUDIT_PASS}
+    origin: https://stg.example.com      # 省略時は url のオリジンにだけ送る
 ```
 
 ## ホワイトリスト（whitelist.yml）

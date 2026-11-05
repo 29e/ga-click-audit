@@ -46,6 +46,21 @@ export interface AuditConfig {
   viewport: { width: number; height: number };
   locale: string;
   headless: boolean;
+  auth?: { basic?: BasicAuth };
+  /**
+   * 使うブラウザ。auto: Playwright同梱のChromium → インストール済みChrome → Edge の順に試す
+   * （npm の install スクリプトが止められて Chromium を落とせていない環境でも動くように）
+   */
+  browser: BrowserChoice;
+}
+
+export type BrowserChoice = 'auto' | 'chromium' | 'chrome' | 'msedge';
+
+export interface BasicAuth {
+  username: string;
+  password: string;
+  /** 認証情報を送る先のオリジン。省略時は対象URLのオリジンだけに送る（他ホストに漏らさない） */
+  origin?: string;
 }
 
 export interface WhitelistEventSpec {
@@ -80,6 +95,7 @@ const DEFAULTS: Omit<AuditConfig, 'url' | 'whitelist'> = {
   viewport: { width: 1280, height: 800 },
   locale: 'ja-JP',
   headless: true,
+  browser: 'auto',
 };
 
 export interface LoadedConfig {
@@ -88,10 +104,12 @@ export interface LoadedConfig {
   outputDir: string;
 }
 
-export async function loadConfig(configPath: string): Promise<LoadedConfig> {
-  const abs = path.resolve(configPath);
-  const raw = (YAML.parse(await readFile(abs, 'utf8')) ?? {}) as Partial<AuditConfig>;
-  if (!raw.url) throw new Error(`${configPath}: url がありません`);
+/** 既定値を埋めて検証する（CLIのYAMLと管理画面の保存データの両方から使う） */
+export function resolveConfig(raw: Partial<AuditConfig>): AuditConfig {
+  if (!raw.url) throw new Error('URL がありません');
+  let u: URL;
+  try { u = new URL(raw.url); } catch { throw new Error(`URL の形式が正しくありません: ${raw.url}`); }
+  if (!/^https?:$/.test(u.protocol)) throw new Error('URL は http:// か https:// で始めてください');
   const config: AuditConfig = {
     ...DEFAULTS,
     ...raw,
@@ -100,6 +118,30 @@ export async function loadConfig(configPath: string): Promise<LoadedConfig> {
     network: { ...DEFAULTS.network, ...(raw.network ?? {}) },
     viewport: { ...DEFAULTS.viewport, ...(raw.viewport ?? {}) },
   } as AuditConfig;
+  if (config.network.allowHosts && config.network.allowHosts.length === 0) config.network.allowHosts = undefined;
+  const basic = config.auth?.basic;
+  if (basic && !basic.username) config.auth = undefined;
+  return config;
+}
+
+/** 文字列中の ${ENV_NAME} を環境変数で置き換える（パスワードを設定ファイルに書かないため） */
+export function expandEnv(v: string): string {
+  return v.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, name) => {
+    const val = process.env[name];
+    if (val === undefined) throw new Error(`環境変数 ${name} が設定されていません`);
+    return val;
+  });
+}
+
+export async function loadConfig(configPath: string): Promise<LoadedConfig> {
+  const abs = path.resolve(configPath);
+  const raw = (YAML.parse(await readFile(abs, 'utf8')) ?? {}) as Partial<AuditConfig>;
+  const basic = raw.auth?.basic;
+  if (basic) {
+    basic.username = expandEnv(String(basic.username ?? ''));
+    basic.password = expandEnv(String(basic.password ?? ''));
+  }
+  const config = resolveConfig(raw);
   const base = path.dirname(abs);
   let whitelist: Whitelist | null = null;
   if (config.whitelist) {
