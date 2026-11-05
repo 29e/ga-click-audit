@@ -7,7 +7,10 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import YAML from 'yaml';
+import type { Browser, BrowserContext } from 'playwright';
 import { AuditCancelled, runAuditWith, type Phase } from './audit.js';
+import { launchBrowser } from './browser.js';
+import { contextBaseOptions } from './runner.js';
 import { resolveConfig, type Whitelist } from './config.js';
 import { isDevice, type DeviceChoice } from './devices.js';
 import { diffRuns, type RunResultsFile } from './diff.js';
@@ -38,6 +41,7 @@ async function startRun(project: Project, opts: { headed?: boolean; only?: numbe
   if (opts.device !== undefined && !isDevice(opts.device)) throw new HttpError(400, '端末は pc / iphone / android のどれかです');
   // 実行時に端末を選んだらその回だけ切り替える
   const config = resolveConfig({ ...project.config, ...(opts.device ? { device: opts.device } : {}) });
+  config.storageState = project.session?.storageState;
   const meta: RunMeta = {
     id: newId(), projectId: project.id, projectName: project.name, url: config.url,
     startedAt: new Date().toISOString(), status: 'running', usedWhitelist: !!project.whitelist, device: config.device,
@@ -74,13 +78,76 @@ const withLive = (m: RunMeta) => {
   return l ? { ...m, progress: { phase: l.phase, done: l.done, total: l.total }, log: l.log.slice(-200) } : m;
 };
 
+// ---------------- ログイン状態の保存（画面付きブラウザで本人がログイン） ----------------
+
+interface Capture { browser: Browser; ctx: BrowserContext; device: string; timer: NodeJS.Timeout; closed: boolean }
+const captures = new Map<string, Capture>();
+
+async function stopCapture(id: string) {
+  const c = captures.get(id);
+  if (!c) return;
+  captures.delete(id);
+  clearTimeout(c.timer);
+  await c.browser.close().catch(() => {});
+}
+
+async function startCapture(pr: Project) {
+  if (captures.has(pr.id)) throw new HttpError(409, 'すでにログイン用のブラウザを開いています');
+  const config = resolveConfig(pr.config);
+  // 本人が操作するので画面付き。テスト時だけ環境変数で画面なしにできる
+  const { browser } = await launchBrowser(config.browser, !!process.env.GA_AUDIT_CAPTURE_HEADLESS);
+  // 毎回まっさらな状態からログインしてもらう
+  const ctx = await browser.newContext(contextBaseOptions(config, { withSession: false }));
+  const patterns = config.collect.pathPatterns.map((p) => new RegExp(p));
+  // ログイン操作中のGA4送信も止める（本番データを汚さない）
+  await ctx.route((u) => patterns.some((r) => r.test(u.pathname)), (r) => r.fulfill({ status: 204, body: '' }));
+  const c: Capture = {
+    browser, ctx, device: config.device, closed: false,
+    // 放置されたら30分で閉じる
+    timer: setTimeout(() => { stopCapture(pr.id); }, 30 * 60_000),
+  };
+  browser.on('disconnected', () => { c.closed = true; captures.delete(pr.id); clearTimeout(c.timer); });
+  captures.set(pr.id, c);
+  const page = await ctx.newPage();
+  page.goto(config.login?.url || config.url).catch(() => { /* 開けなくても本人がURLを入れ直せる */ });
+}
+
+async function saveCapture(pr: Project) {
+  const c = captures.get(pr.id);
+  if (!c || c.closed) throw new HttpError(409, 'ログイン用のブラウザが開いていません（閉じられたか時間切れです）。もう一度「ブラウザでログインして保存」から始めてください');
+  // ウィンドウを閉じていてもコンテキストが生きていれば保存できる
+  const storageState = await c.ctx.storageState();
+  pr.session = { storageState, savedAt: new Date().toISOString(), device: c.device };
+  pr.updatedAt = new Date().toISOString();
+  await saveProject(pr);
+  await stopCapture(pr.id);
+}
+
 // ---------------- プロジェクト（パスワードは画面に返さない） ----------------
+
+function sessionInfo(p: Project) {
+  const s = p.session;
+  if (!s) return null;
+  const cookies = s.storageState.cookies ?? [];
+  const exp = cookies.map((c) => c.expires).filter((e) => e > 0);
+  return {
+    savedAt: s.savedAt,
+    device: s.device,
+    cookies: cookies.length,
+    domains: [...new Set(cookies.map((c) => c.domain.replace(/^\./, '')))].sort(),
+    /** いちばん早く切れる Cookie の期限（無期限・セッションCookieのみなら null） */
+    earliestExpiry: exp.length ? new Date(Math.min(...exp) * 1000).toISOString() : null,
+    hasSessionCookies: cookies.some((c) => c.expires <= 0),
+  };
+}
 
 function publicProject(p: Project) {
   const basic = p.config.auth?.basic;
   return {
     ...p,
     whitelist: undefined,
+    session: sessionInfo(p),
+    capturing: captures.has(p.id),
     whitelistEnabled: !!p.whitelist,
     config: { ...p.config, auth: basic ? { basic: { ...basic, password: '' } } : undefined },
     passwordSet: !!basic?.password,
@@ -197,8 +264,33 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     }
     if (m === 'DELETE') {
       if ([...live.keys()].length) throw new HttpError(409, '監査の実行中は削除できません');
+      await stopCapture(pr.id);
       await deleteProject(pr.id);
       return send(res, 200, { ok: true });
+    }
+  }
+  if ((mm = p.match(/^\/api\/projects\/([a-f0-9]+)\/session(?:\/(start|save|cancel))?$/))) {
+    const pr = await getProject(mm[1]);
+    if (!pr) throw new HttpError(404, '設定が見つかりません');
+    const action = mm[2];
+    if (!action && m === 'GET') return send(res, 200, { session: sessionInfo(pr), capturing: captures.has(pr.id) });
+    if (!action && m === 'DELETE') {
+      delete pr.session;
+      pr.updatedAt = new Date().toISOString();
+      await saveProject(pr);
+      return send(res, 200, { session: null, capturing: captures.has(pr.id) });
+    }
+    if (m === 'POST' && action === 'start') {
+      try { await startCapture(pr); } catch (e: any) { throw e instanceof HttpError ? e : new HttpError(400, e.message); }
+      return send(res, 200, { session: sessionInfo(pr), capturing: true });
+    }
+    if (m === 'POST' && action === 'save') {
+      await saveCapture(pr);
+      return send(res, 200, { session: sessionInfo(pr), capturing: false });
+    }
+    if (m === 'POST' && action === 'cancel') {
+      await stopCapture(pr.id);
+      return send(res, 200, { session: sessionInfo(pr), capturing: false });
     }
   }
   if ((mm = p.match(/^\/api\/projects\/([a-f0-9]+)\/whitelist$/))) {

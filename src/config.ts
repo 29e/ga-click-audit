@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import YAML from 'yaml';
+import type { BrowserContextOptions } from 'playwright';
 import { isDevice, type DeviceChoice } from './devices.js';
 
 export interface AuditConfig {
@@ -52,11 +53,27 @@ export interface AuditConfig {
   device: DeviceChoice;
   /** UAを直接指定したいとき（アプリ内Webview等）。端末のUAを上書きする */
   userAgent?: string;
+  login?: LoginConfig;
+  /** true: ログアウト・サインアウトらしい要素はクリックしない（セッションを壊さない） */
+  excludeLogout: boolean;
+  /** 実行時だけ渡すログイン状態（Cookie・localStorage）。設定ファイルには保存しない */
+  storageState?: StorageState;
   /**
    * 使うブラウザ。auto: Playwright同梱のChromium → インストール済みChrome → Edge の順に試す
    * （npm の install スクリプトが止められて Chromium を落とせていない環境でも動くように）
    */
   browser: BrowserChoice;
+}
+
+export type StorageState = Exclude<BrowserContextOptions['storageState'], string | undefined>;
+
+export interface LoginConfig {
+  /** ログイン状態を保存するときに最初に開くページ。省略時は対象URL */
+  url?: string;
+  /** ログイン中にだけ表示される要素（CSSセレクタ）。無ければ「ログインが切れている」として止める */
+  checkSelector?: string;
+  /** ログイン画面のURLに含まれる文字（正規表現）。対象URLを開いてここに飛ばされたらログイン切れ */
+  loginUrlPattern?: string;
 }
 
 export type BrowserChoice = 'auto' | 'chromium' | 'chrome' | 'msedge';
@@ -102,6 +119,7 @@ const DEFAULTS: Omit<AuditConfig, 'url' | 'whitelist'> = {
   headless: true,
   browser: 'auto',
   device: 'pc',
+  excludeLogout: true,
 };
 
 export interface LoadedConfig {

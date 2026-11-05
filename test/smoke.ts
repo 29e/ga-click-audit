@@ -102,6 +102,30 @@ try {
       assert.equal(byText['詳細を見る'], 'ok');
     });
   }
+  const member = { url: 'http://127.0.0.1:4791/member.html', ...quick, login: { checkSelector: '.user-name', loginUrlPattern: 'login\\.html' } };
+  const session = { cookies: [{ name: 'demo_login', value: '1', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' as const }], origins: [] };
+  await test('ログイン: 保存したログイン状態で会員ページを監査でき、ログアウトは押さない', async () => {
+    const cfg = resolveConfig(member);
+    cfg.storageState = session;
+    const r = await runAuditWith({ config: cfg, whitelist: null, outputDir: path.join(out, 'member') }, { log: () => {} });
+    const texts = r.results.map((x) => x.target.text);
+    assert.deepEqual(texts.sort(), ['クーポン', 'ポイント履歴']);
+    assert.ok(r.results.every((x) => x.checks.some((c) => c.event.name === 'member_menu')));
+  });
+  await test('ログイン: ログイン状態が無ければ「ログインしていません」で止まる', async () => {
+    await assert.rejects(runAuditWith({ config: resolveConfig(member), whitelist: null, outputDir: path.join(out, 'member-ng') }, { log: () => {} }), /ログインしていません.*ログイン画面/);
+  });
+  await test('ログイン: 期限切れ（要素が無い）は「ログインが切れています」で止まる', async () => {
+    const cfg = resolveConfig({ ...member, login: { checkSelector: '.not-exist' } });
+    cfg.storageState = session;
+    await assert.rejects(runAuditWith({ config: cfg, whitelist: null, outputDir: path.join(out, 'member-exp') }, { log: () => {} }), /ログインが切れています/);
+  });
+  await test('ログイン: ログアウト除外をオフにすると対象に入る', async () => {
+    const cfg = resolveConfig({ ...member, excludeLogout: false });
+    cfg.storageState = session;
+    const r = await runAuditWith({ config: cfg, whitelist: null, outputDir: path.join(out, 'member-lo') }, { log: () => {}, only: [1] });
+    assert.equal(r.results[0].target.text, 'ログアウト');
+  });
   await test('CSV: 書き出し→読み込みでホワイトリストが一致（日本語の区分・BOMも可）', async () => {
     const rows = whitelistToRows(wl);
     assert.deepEqual(rowsToWhitelist(csvToRows(rowsToCsv(rows))).events, rowsToWhitelist(rows).events);

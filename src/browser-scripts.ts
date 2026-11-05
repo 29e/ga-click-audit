@@ -118,10 +118,15 @@ export const ENUMERATE_JS = `(args) => {
     return parts.join(' > ');
   };
   const ex = args.exclude.length ? args.exclude.join(',') : null;
+  // ログアウト・サインアウトはクリックしない（保存したログイン状態がサーバー側で無効になるため）
+  const LOGOUT = /log[-_ ]?out|sign[-_ ]?out|ログアウト|サインアウト/i;
+  const isLogout = (el) => [el.innerText, el.getAttribute('href'), el.getAttribute('aria-label'), el.id, typeof el.className === 'string' ? el.className : '', el.value]
+    .some((v) => v && LOGOUT.test(v));
   const out = [];
   for (const el of document.querySelectorAll(args.selector)) {
     if (out.length >= args.max) break;
     if (!isVisible(el)) continue;
+    if (args.excludeLogout && isLogout(el)) continue;
     if (ex && el.closest(ex)) continue;
     const r = el.getBoundingClientRect();
     out.push({

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>デモ: 会員ページ</title>
+<script>
+  // ログインしていなければログイン画面へ
+  if (!/(^|; )demo_login=1/.test(document.cookie)) location.replace('login.html');
+</script>
+<style>
+  body { font-family: sans-serif; margin: 0; background: #f6f7f9; }
+  header { background: #1f3b73; color: #fff; padding: 12px 20px; display: flex; justify-content: space-between; align-items: center; }
+  main { max-width: 720px; margin: 24px auto; padding: 0 16px; }
+  section { background: #fff; border-radius: 8px; padding: 20px; }
+  button { font-size: 15px; padding: 10px 18px; border-radius: 6px; border: 1px solid #1f3b73; background: #fff; color: #1f3b73; margin: 4px; }
+  header button { border-color: #fff; background: transparent; color: #fff; }
+</style>
+<script src="mini-gtm.js"></script>
+</head>
+<body>
+<header>
+  <span class="user-name">デモ会員さん</span>
+  <button id="logout" data-ga-event="logout" data-ga-params='{}'>ログアウト</button>
+</header>
+<main>
+  <section>
+    <h2>会員メニュー</h2>
+    <button data-ga-event="member_menu" data-ga-params='{"menu":"points"}'>ポイント履歴</button>
+    <button data-ga-event="member_menu" data-ga-params='{"menu":"coupon"}'>クーポン</button>
+  </section>
+</main>
+<script>
+  document.getElementById('logout').addEventListener('click', function () {
+    document.cookie = 'demo_login=; path=/; max-age=0';
+    location.href = 'login.html';
+  });
+</script>
+</body>
+</html>

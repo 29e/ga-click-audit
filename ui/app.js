@@ -113,6 +113,7 @@ async function projectsPage() {
       h('div', { class: 'row small', style: 'margin-top:8px' },
         h('span', { class: 'badge running' }, DEVICE[p.config.device || 'pc']),
         p.config.auth && p.config.auth.basic ? h('span', { class: 'badge running' }, 'Basic認証') : null,
+        p.session ? h('span', { class: 'badge running' }, 'ログイン保存済み') : null,
         h('span', { class: 'badge running' }, p.whitelistEnabled ? 'ホワイトリスト照合' : '観測のみ')),
       h('div', { class: 'small', style: 'margin-top:8px' },
         p.lastRun ? [h('span', { class: `badge ${p.lastRun.status}` }, STATUS[p.lastRun.status]), ' ', fmtDate(p.lastRun.startedAt), ' ', counts(p.lastRun.summary)]
@@ -159,6 +160,10 @@ function settingsTab(root, p) {
     user: h('input', { type: 'text', value: basic ? basic.username : '', autocomplete: 'off' }),
     pass: h('input', { type: 'password', value: '', autocomplete: 'new-password', placeholder: p && p.passwordSet ? '（保存済み。変えるときだけ入力）' : '' }),
     origin: h('input', { type: 'text', value: basic && basic.origin ? basic.origin : '', placeholder: '省略時は対象URLのオリジンだけに送る' }),
+    loginUrl: h('input', { type: 'url', value: (c.login && c.login.url) || '', placeholder: '省略時は対象URL' }),
+    loginCheck: h('input', { type: 'text', value: (c.login && c.login.checkSelector) || '', placeholder: '例: .user-name, #mypage-link' }),
+    loginUrlPattern: h('input', { type: 'text', value: (c.login && c.login.loginUrlPattern) || '', placeholder: '例: /login|id\\.example\\.com' }),
+    excludeLogout: h('input', { type: 'checkbox', checked: c.excludeLogout !== false }),
     selector: h('input', { type: 'text', value: (c.targets && c.targets.selector) || 'a, button, [role=button], input[type=submit], input[type=button]' }),
     exclude: h('textarea', {}, ((c.targets && c.targets.exclude) || []).join('\n')),
     max: num((c.targets && c.targets.max) || 100, 1, 1000),
@@ -207,6 +212,10 @@ function settingsTab(root, p) {
       viewport: { width: Number(f.vw.value), height: Number(f.vh.value) },
       browser: f.browser.value,
       device: f.device.value,
+      login: (f.loginUrl.value.trim() || f.loginCheck.value.trim() || f.loginUrlPattern.value.trim())
+        ? { url: f.loginUrl.value.trim() || undefined, checkSelector: f.loginCheck.value.trim() || undefined, loginUrlPattern: f.loginUrlPattern.value.trim() || undefined }
+        : undefined,
+      excludeLogout: f.excludeLogout.checked,
       userAgent: f.ua.value.trim() || undefined,
       auth: f.authOn.checked ? { basic: { username: f.user.value.trim(), password: f.pass.value, origin: f.origin.value.trim() || undefined } } : undefined,
     };
@@ -237,6 +246,14 @@ function settingsTab(root, p) {
       authBox,
       h('div', { class: 'muted small' }, 'パスワードはこのPCの data/ フォルダに保存されます（画面には表示しません）。data/ は共有しないでください。')),
     h('div', { class: 'card' },
+      h('h2', {}, 'ログイン（ログインが必要なページだけ）'),
+      p ? sessionPanel(p) : h('div', { class: 'notice' }, '設定を作成したあとで、ログイン状態を保存できます'),
+      h('div', { class: 'cols', style: 'margin-top:12px' },
+        field('ログイン中にだけ出る要素（推奨）', f.loginCheck, '実行前にこれがあるか確かめ、無ければ「ログインが切れています」と止めます（CSSセレクタ）'),
+        field('ログイン画面のURL（任意）', f.loginUrlPattern, '対象URLを開いてこのURLに飛ばされたらログイン切れとみなします（正規表現）'),
+        field('ログイン保存時に最初に開くページ（任意）', f.loginUrl)),
+      h('label', { class: 'check' }, f.excludeLogout, 'ログアウト・サインアウトらしい要素はクリックしない（推奨）')),
+    h('div', { class: 'card' },
       h('h2', {}, 'クリック対象'),
       field('対象セレクタ', f.selector, 'クリック対象として拾う要素（CSSセレクタ）'),
       field('除外セレクタ（1行に1つ）', f.exclude, '例: .cookie-banner *'),
@@ -264,6 +281,44 @@ function settingsTab(root, p) {
     h('div', { class: 'row' },
       h('button', { class: 'primary', onclick: save }, p ? '保存' : '作成'),
       p ? h('button', { class: 'danger', onclick: del }, 'この設定を削除') : null));
+}
+
+// ---------- ログイン状態の保存 ----------
+let sessionPoll = null;
+function sessionPanel(p) {
+  const box = h('div');
+  const render = (st) => {
+    clearTimeout(sessionPoll);
+    const s = st.session;
+    const act = async (method, path, msg) => {
+      try { const r = await api(method, `/api/projects/${p.id}/session${path}`, method === 'POST' ? {} : undefined); if (msg) toast(msg); render(r); }
+      catch (e) { toast(e.message, true); }
+    };
+    if (st.capturing) {
+      box.replaceChildren(h('div', { class: 'notice' },
+        h('b', {}, 'ログイン用のブラウザを開きました。'),
+        h('div', {}, '開いたブラウザでいつもどおりログインし（2段階認証もそのまま）、ログイン後の画面が出たら「保存」を押してください。ウィンドウを閉じてしまっても保存できます。30分で自動的に閉じます。'),
+        h('div', { class: 'row', style: 'margin-top:8px' },
+          h('button', { class: 'primary', onclick: () => act('POST', '/save', 'ログイン状態を保存しました') }, '保存'),
+          h('button', { onclick: () => act('POST', '/cancel', 'キャンセルしました') }, 'キャンセル'))));
+      sessionPoll = setTimeout(async () => { if (box.isConnected) render(await api('GET', `/api/projects/${p.id}/session`)); }, 3000);
+      return;
+    }
+    const info = s ? h('div', {},
+      h('div', {}, h('span', { class: 'badge ok' }, '保存済み'), ' ', fmtDate(s.savedAt), ` ・ ${DEVICE[s.device] || s.device}で保存 ・ Cookie ${s.cookies} 件`),
+      h('div', { class: 'muted small' }, 'ドメイン: ', s.domains.join(', ') || 'なし'),
+      h('div', { class: 'muted small' },
+        s.earliestExpiry ? `いちばん早く切れるCookieの期限: ${fmtDate(s.earliestExpiry)}` : '期限つきのCookieはありません',
+        s.hasSessionCookies ? '（ブラウザを閉じると消える種類のCookieも含みます。サイト側の期限で切れることがあります）' : ''),
+      s.device !== (p.config.device || 'pc') ? h('div', { class: 'small', style: 'color:var(--warn)' }, `※ 保存したときの端末（${DEVICE[s.device] || s.device}）と、設定の端末が違います。サイトによってはログインが切れます`) : null)
+      : h('div', { class: 'muted' }, 'ログイン状態は保存されていません（ログイン不要のページならこのままでOK）');
+    box.replaceChildren(info, h('div', { class: 'row', style: 'margin-top:8px' },
+      h('button', { onclick: () => act('POST', '/start') }, s ? 'ブラウザでログインし直して保存' : 'ブラウザでログインして保存'),
+      s ? h('button', { class: 'danger', onclick: () => { if (confirm('保存したログイン状態を削除しますか？')) act('DELETE', '', '削除しました'); } }, '削除') : null),
+      h('div', { class: 'muted small', style: 'margin-top:6px' }, 'ログイン状態（Cookie等）はこのPCの data/ フォルダに保存されます。パスワードと同じく共有しないでください。ツールはパスワードを保存しません。'));
+  };
+  render({ session: p.session, capturing: p.capturing });
+  return box;
 }
 
 // ---------- ホワイトリスト ----------

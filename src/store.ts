@@ -8,7 +8,7 @@ import { mkdir, readFile, readdir, rm, writeFile, rename } from 'node:fs/promise
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AuditConfig, Whitelist } from './config.js';
+import type { AuditConfig, StorageState, Whitelist } from './config.js';
 import type { AuditSummary } from './audit.js';
 import type { DeviceChoice } from './devices.js';
 
@@ -17,7 +17,15 @@ export const DATA_DIR = process.env.GA_AUDIT_DATA ? path.resolve(process.env.GA_
 const PROJECTS = path.join(DATA_DIR, 'projects');
 export const RUNS = path.join(DATA_DIR, 'runs');
 
-export type ProjectConfig = Partial<Omit<AuditConfig, 'whitelist' | 'output'>>;
+export type ProjectConfig = Partial<Omit<AuditConfig, 'whitelist' | 'output' | 'storageState'>>;
+
+/** 保存したログイン状態（Cookie・localStorage）。パスワード同様に扱う */
+export interface SavedSession {
+  storageState: StorageState;
+  savedAt: string;
+  /** 保存したときの端末（サイトによってはUAとセッションが結びつく） */
+  device: string;
+}
 
 export interface Project {
   id: string;
@@ -25,6 +33,7 @@ export interface Project {
   config: ProjectConfig;
   /** null = ホワイトリストを使わない（観測のみ） */
   whitelist: Whitelist | null;
+  session?: SavedSession;
   createdAt: string;
   updatedAt: string;
 }

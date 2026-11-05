@@ -64,13 +64,7 @@ const MARK_COLOR = '#e6194b';
  * 監視は page ではなく context に付けるので、遷移や別タブをまたいでも記録が消えない。
  */
 async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
-  const basic = cfg.auth?.basic;
-  const ctx: BrowserContext = await browser.newContext({
-    ...contextOptionsFor(cfg),
-    locale: cfg.locale,
-    // Basic認証: 対象URLのオリジン（または指定したオリジン）にだけ認証情報を送る
-    httpCredentials: basic ? { username: basic.username, password: basic.password, origin: basic.origin || new URL(cfg.url).origin } : undefined,
-  });
+  const ctx: BrowserContext = await browser.newContext(contextBaseOptions(cfg));
   const state = {
     recording: false,
     clickAt: 0,
@@ -178,6 +172,36 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
 
 export class PageLoadError extends Error {}
 
+/** 端末・Basic認証・ログイン状態をまとめたコンテキストの設定（監査とログイン保存で共通） */
+export function contextBaseOptions(cfg: AuditConfig, opts: { withSession?: boolean } = {}) {
+  const basic = cfg.auth?.basic;
+  return {
+    ...contextOptionsFor(cfg),
+    locale: cfg.locale,
+    // Basic認証: 対象URLのオリジン（または指定したオリジン）にだけ認証情報を送る
+    httpCredentials: basic ? { username: basic.username, password: basic.password, origin: basic.origin || new URL(cfg.url).origin } : undefined,
+    storageState: opts.withSession === false ? undefined : cfg.storageState,
+  };
+}
+
+/** ログインが必要な設定なら、ログインできているかを確かめる */
+async function checkLogin(page: Page, cfg: AuditConfig) {
+  const login = cfg.login;
+  if (!login?.checkSelector && !login?.loginUrlPattern) return;
+  const fail = (why: string) => new PageLoadError(cfg.storageState
+    ? `ログインが切れています（${why}）。設定画面の「ブラウザでログインして保存」をやり直してください`
+    : `ログインしていません（${why}）。設定画面の「ブラウザでログインして保存」でログイン状態を保存してください`);
+  if (login.loginUrlPattern) {
+    let re: RegExp;
+    try { re = new RegExp(login.loginUrlPattern); } catch { throw new PageLoadError(`「ログイン画面のURL」の正規表現が正しくありません: ${login.loginUrlPattern}`); }
+    if (re.test(page.url())) throw fail(`ログイン画面 ${page.url()} に移動しました`);
+  }
+  if (login.checkSelector) {
+    const ok = await page.locator(login.checkSelector).first().waitFor({ state: 'visible', timeout: 5_000 }).then(() => true, () => false);
+    if (!ok) throw fail(`ログイン中に出るはずの要素 ${login.checkSelector} がありません`);
+  }
+}
+
 async function gotoAndSettle(page: Page, cfg: AuditConfig) {
   const res = await page.goto(cfg.url, { waitUntil: 'load', timeout: 30_000 });
   const status = res?.status() ?? 0;
@@ -188,6 +212,7 @@ async function gotoAndSettle(page: Page, cfg: AuditConfig) {
   }
   if (status >= 400) throw new PageLoadError(`ページを開けませんでした（HTTP ${status}）: ${cfg.url}`);
   await page.waitForTimeout(cfg.settleMs);
+  await checkLogin(page, cfg);
 }
 
 export interface Snapshot {
@@ -204,7 +229,7 @@ export async function snapshot(browser: Browser, cfg: AuditConfig): Promise<Snap
   const s = await openSession(browser, cfg, 'hold');
   try {
     await gotoAndSettle(s.page, cfg);
-    const raw: Omit<Target, 'index'>[] = await s.page.evaluate(`(${ENUMERATE_JS})(${JSON.stringify(cfg.targets)})`);
+    const raw: Omit<Target, 'index'>[] = await s.page.evaluate(`(${ENUMERATE_JS})(${JSON.stringify({ ...cfg.targets, excludeLogout: cfg.excludeLogout })})`);
     const targets: Target[] = raw.map((t, i) => ({ ...t, index: i + 1 }));
     const pageSize: { width: number; height: number } = await s.page.evaluate(`(${PAGE_SIZE_JS})()`);
 
