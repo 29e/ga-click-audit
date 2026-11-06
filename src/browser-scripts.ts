@@ -203,3 +203,28 @@ export const UNFLUSH_JS = `() => {
   try { delete document.hidden; } catch (e) {}
   document.dispatchEvent(new Event('visibilitychange'));
 }`;
+
+/**
+ * クリックが本当にその要素に届いたかを確かめる（locator.evaluate で要素を受け取る）。
+ * 押した瞬間に要素が動く（カルーセルが押されたスライドを寄せる等）と、mousedown と mouseup が別の要素に当たり、
+ * click は両方の共通の親（スライドの並び全体など）で起きてリンクは開かない。Playwright のクリックは成功扱いになるので、
+ * 最初の本物の click がその要素（か中身）を通ったかを __gaAuditReport で知らせる
+ */
+export const CLICK_PROBE_JS = `(el) => {
+  try { delete window.__gaAuditClickTarget; } catch (e) {}
+  if (!el) return;
+  const describe = (n) => {
+    if (!n || !n.tagName) return (n && n.nodeName) || '?';
+    let s = n.tagName.toLowerCase();
+    if (n.id) s += '#' + n.id;
+    else if (typeof n.className === 'string' && n.className.trim()) s += '.' + n.className.trim().split(/\\s+/).slice(0, 2).join('.');
+    return s.slice(0, 120);
+  };
+  const onClick = (e) => {
+    if (!e.isTrusted) return;
+    window.removeEventListener('click', onClick, true);
+    const ok = e.composedPath().includes(el);
+    try { if (window.__gaAuditReport) window.__gaAuditReport({ kind: 'clickHit', ok, on: ok ? undefined : describe(e.target), docId: window.__gaAuditDocId }); } catch (err) {}
+  };
+  window.addEventListener('click', onClick, true);
+}`;

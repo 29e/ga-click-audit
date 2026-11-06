@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>デモ: 押すと動くカルーセル</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  /* 両隣のスライドが少し見えるカルーセル。位置は transform で動かす（Splide 等と同じ） */
+  .viewport { overflow: hidden; padding: 16px 0; }
+  .list { display: flex; gap: 12px; margin: 0; padding: 0; list-style: none; transform: translateX(40px); }
+  .slide { flex: 0 0 260px; }
+  .slide a { display: block; height: 120px; line-height: 120px; text-align: center; background: #1f3b73; color: #fff; text-decoration: none; border-radius: 8px; }
+</style>
+<script src="mini-gtm.js"></script>
+</head>
+<body>
+<div class="viewport">
+  <ul class="list" id="peek-list">
+    <li class="slide"><a href="next.html?banner=1" data-ga-event="select_content" data-ga-params='{"content_type":"banner","item_id":"1"}'>バナー1</a></li>
+    <li class="slide"><a href="next.html?banner=2" data-ga-event="select_content" data-ga-params='{"content_type":"banner","item_id":"2"}'>バナー2</a></li>
+  </ul>
+</div>
+<script>
+// 表示中でないスライドを押すと、指を離す前にそのスライドを中央へ動かす。
+// mousedown と mouseup が別の要素に当たるので、click は両方の共通の親（ul）で起き、リンクは開かない
+var list = document.getElementById('peek-list');
+var slides = Array.prototype.slice.call(list.children);
+var current = 0;
+list.addEventListener('pointerdown', function (e) {
+  var i = slides.findIndex(function (s) { return s.contains(e.target); });
+  if (i < 0 || i === current) return;
+  current = i;
+  list.style.transform = 'translateX(' + (40 - i * 272) + 'px)';
+});
+</script>
+</body>
+</html>

@@ -301,6 +301,31 @@ try {
     assert.equal(r.results.filter((x) => x.target.offscreen).length, 2);
     assert.ok(!r.results[0].target.offscreen);
   });
+  await test('押した瞬間に動くカルーセルで、クリックが別の要素に当たったことを見つける', async () => {
+    const r = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4791/peek.html', ...quick }), whitelist: null, outputDir: path.join(out, 'peek') }, { log: () => {} });
+    const byText = Object.fromEntries(r.results.map((x) => [x.target.text, x]));
+    // 表示中のスライドは普通にクリックできる
+    assert.deepEqual(byText['バナー1'].issues.map((i) => i.code), []);
+    assert.ok(byText['バナー1'].runs.every((x) => x.clickHit?.ok === true));
+    // 隣のスライドは押すと動くので click は並び全体（ul）で起きる。「GA4送信なし」ではなく「別の要素に当たった」にする
+    assert.deepEqual(byText['バナー2'].issues.map((i) => i.code), ['click_missed']);
+    assert.match(byText['バナー2'].issues[0].message, /ul#peek-list/);
+    assert.deepEqual(byText['バナー2'].navigations, []);
+  });
+  await test('クリックが外れた回だけ見えた送信は判定に使わない', async () => {
+    const ev = { name: 'select_content', params: { item_id: 'list' }, userProps: {}, t: 50, sources: ['network' as const], onOrigin: true, ignored: false };
+    const run = (mode: 'normal' | 'hold', ok: boolean) => ({ mode, rawHits: [], navigations: [], events: [ev], dataLayer: [], clickHit: ok ? { ok } : { ok, on: 'ul#list' } });
+    const target = { index: 1, selector: 'a', text: 'x' } as any;
+    const all = judge(target, [run('normal', false), run('hold', false)], null);
+    assert.deepEqual(all.issues.map((i) => i.code), ['click_missed']);
+    assert.equal(all.checks.length, 0);
+    assert.equal(all.otherEvents.length, 1, '見えた送信は判定外に残す');
+    // 一部の回だけ外れたときは、届いた回の結果で判定を続ける
+    const some = judge(target, [run('normal', true), run('normal', false), run('hold', true)], null);
+    assert.deepEqual(some.issues.map((i) => i.code), ['click_missed']);
+    assert.match(some.issues[0].message, /1\/3 回/);
+    assert.equal(some.checks.length, 1);
+  });
   await test('クリックと関係なく時間で送られるイベント（カルーセルの表示計測）を欠損・重複と判定しない', async () => {
     const r = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4791/autoplay.html', ...quick }), whitelist: null, outputDir: path.join(out, 'autoplay') }, { log: () => {} });
     const byText = Object.fromEntries(r.results.map((x) => [x.target.text, x]));

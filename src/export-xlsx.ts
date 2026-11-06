@@ -39,6 +39,7 @@ const ISSUE_LABEL: Record<Issue['code'], string> = {
   no_hit_gtm_click: '送信なし（gtm.clickあり）',
   no_hit: '送信なし（gtm.clickもなし）',
   click_error: 'クリックできなかった',
+  click_missed: 'クリックが別の要素に当たった',
 };
 const ROLE_LABEL: Record<ParamRole, string> = { required: '必須', optional: '任意', global: '共通', unlisted: '登録外', observed: '観測' };
 const DEVICE_LABEL: Record<string, string> = { pc: 'PC', iphone: 'iPhone', android: 'Android' };

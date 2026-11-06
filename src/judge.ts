@@ -17,7 +17,8 @@ export interface Issue {
     | 'duplicate'            // 1クリックで同じイベントが複数回
     | 'no_hit_gtm_click'     // gtm.click は出たが GA4 送信なし
     | 'no_hit'               // gtm.click も GA4 送信もなし
-    | 'click_error';         // クリックできなかった
+    | 'click_error'          // クリックできなかった
+    | 'click_missed';        // クリックが別の要素に当たった（押した瞬間に要素が動いた等）
   message: string;
   event?: string;
 }
@@ -169,10 +170,24 @@ export function judge(target: Target, runs: RunResult[], wl: Whitelist | null, o
   for (const r of runs) {
     if (r.error) issues.push({ level: 'warn', code: 'click_error', message: `${r.mode === 'hold' ? '遷移停止' : '通常'}モードでクリック失敗: ${r.error}` });
   }
+  // クリックが別の要素に当たった回（その回に見えた送信は、この要素のものではない）
+  const clicked = runs.filter((r) => !r.error);
+  const missed = clicked.filter((r) => r.clickHit && !r.clickHit.ok);
+  if (missed.length) {
+    const on = [...new Set(missed.map((r) => r.clickHit!.on).filter(Boolean))].join(', ');
+    issues.push({
+      level: 'warn', code: 'click_missed',
+      message: `クリックがこの要素ではなく ${on || '別の要素'} に当たった（${missed.length}/${clicked.length} 回）→ 押した瞬間に要素が動いた（カルーセル等）か、画面の外にある。手で確認してください`,
+    });
+  }
+  // 全部の回で外れたら、送信の有無やパラメータはこの要素の判定に使えない
+  const allMissed = clicked.length > 0 && missed.length === clicked.length;
 
   // 基準 = 遷移停止モードで観測した内容（失敗していたら通常モードの和集合で代用）
   const split = hold && !hold.error ? splitLateEvents(hold, normals, opts.clickWindowMs ?? DEFAULT_CLICK_WINDOW_MS) : null;
-  const base = split ? split.base : normals.flatMap(relevant);
+  const observed = split ? split.base : normals.flatMap(relevant);
+  // 全部の回で外れたときに見えた送信は判定に使わず、判定外として見せる
+  const base = allMissed ? [] : observed;
   const baseCount = countByName(base);
 
   // 遷移で欠損
@@ -186,7 +201,7 @@ export function judge(target: Target, runs: RunResult[], wl: Whitelist | null, o
     }
   }
   // 送信関数は呼ばれたのに通信が出ていない
-  const hookOnly = new Set(normals.flatMap(relevant).filter((e) => !e.sources.includes('network')).map((e) => e.name));
+  const hookOnly = new Set((allMissed ? [] : normals.flatMap(relevant)).filter((e) => !e.sources.includes('network')).map((e) => e.name));
   for (const name of hookOnly) {
     issues.push({ level: 'ng', code: 'not_on_network', event: name, message: `${name}: 送信処理は呼ばれたが通信として出ていない（ページ終了で破棄された可能性）` });
   }
@@ -208,13 +223,13 @@ export function judge(target: Target, runs: RunResult[], wl: Whitelist | null, o
   }
 
   const gtmClick = runs.some((r) => r.dataLayer.some((d) => CLICK_EVENTS.has(d.entry?.event)));
-  if (base.length === 0 && !issues.some((i) => i.code === 'click_error')) {
+  if (base.length === 0 && !allMissed && !issues.some((i) => i.code === 'click_error')) {
     issues.push(gtmClick
       ? { level: 'warn', code: 'no_hit_gtm_click', message: 'GA4送信なし（gtm.click は発生）→ タグ未設定かトリガー条件外' }
       : { level: 'warn', code: 'no_hit', message: 'GA4送信なし・gtm.click もなし → GTMのクリックリスナーが動いていない' });
   }
 
-  const otherEvents = [...((hold ?? runs[0])?.events.filter((e) => !e.onOrigin || e.ignored) ?? []), ...(split?.late ?? [])];
+  const otherEvents = [...((hold ?? runs[0])?.events.filter((e) => !e.onOrigin || e.ignored) ?? []), ...(split?.late ?? []), ...(allMissed ? observed : [])];
   const navigations = [...new Set(runs.flatMap((r) => r.navigations.map((n) => (n.popup ? `[別タブ] ${n.url}` : n.url))))];
   const status: Status = issues.some((i) => i.level === 'ng') ? 'ng' : issues.some((i) => i.level === 'warn') ? 'warn' : 'ok';
   return { target, status, issues, checks, otherEvents, gtmClick, navigations, runs };

@@ -1,6 +1,6 @@
 import type { Browser, BrowserContext, Page, Route } from 'playwright';
 import { stepLabel, type AuditConfig, type ScenarioStep } from './config.js';
-import { ENUMERATE_JS, FLUSH_JS, OVERLAY_JS, PAGE_SIZE_JS, UNFLUSH_JS, initScript } from './browser-scripts.js';
+import { CLICK_PROBE_JS, ENUMERATE_JS, FLUSH_JS, OVERLAY_JS, PAGE_SIZE_JS, UNFLUSH_JS, initScript } from './browser-scripts.js';
 import { parseCollect } from './collect.js';
 import { regexTest } from './safe-regex.js';
 import { contextOptionsFor } from './devices.js';
@@ -55,6 +55,9 @@ export interface RawHitRecord { url: string; body: string | null; t: number; sou
 
 export interface BlockedRequest { method: string; url: string }
 
+/** クリックが届いた先。ok=false は、その要素ではなく on（例: "ul#splide01-list"）で click が起きた */
+export interface ClickHit { ok: boolean; on?: string }
+
 export interface RunResult {
   mode: Mode;
   /** 捕まえた送信そのもの（デバッグ用） */
@@ -63,6 +66,8 @@ export interface RunResult {
   navigations: Navigation[];
   events: ObservedEvent[];
   dataLayer: DataLayerEntry[];
+  /** クリックがその要素に届いたか（click が起きなかった・調べられなかったときは無い） */
+  clickHit?: ClickHit;
   /** 記録中に遮断した GET/HEAD 以外のリクエスト（network.allowUnsafeRequests が false のとき） */
   blockedRequests?: BlockedRequest[];
   /** 遮断した総数（blockedRequests は先頭だけ保存する） */
@@ -107,6 +112,7 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
     originDocId: null as string | null,
     /** クリック後にメインタブで新しいドキュメントが読み込まれた回数 */
     docEpoch: 0,
+    clickHit: undefined as ClickHit | undefined,
   };
   cfg.collect.pathPatterns.forEach((p) => new RegExp(p)); // 読めないパターンはここで止める
   // パスは監査対象側が決めるので、時間制限つきで当てる（ReDoS対策）。時間切れは「GA4送信ではない」扱い
@@ -154,6 +160,10 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
         const size = json?.length ?? 0;
         const entry = json === undefined ? { __truncated: true, size: 0 } : size > MAX_DL_JSON ? { __truncated: true, size } : p.entry;
         state.dataLayer.push({ t: Date.now() - state.clickAt, entry });
+      } else if (p.kind === 'clickHit') {
+        // クリックしたタブのクリックしたドキュメントからの最初の1件だけ受ける
+        if (!isMain || src.page !== state.mainPage || state.clickHit || p.docId !== state.originDocId || typeof p.ok !== 'boolean') return;
+        state.clickHit = { ok: p.ok, ...(!p.ok && typeof p.on === 'string' ? { on: p.on.slice(0, 120) } : {}) };
       }
     } catch { /* 不正な入力で監査全体を止めない */ }
   });
@@ -463,6 +473,9 @@ export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target
       await s.page.evaluate(`(${UNFLUSH_JS})()`);
     }
     s.state.originDocId = await s.page.evaluate('window.__gaAuditDocId ?? null');
+    // ブラウザ内のコードは文字列で持つ方針なので、要素はいったん window に置いてから渡す
+    await loc.evaluate((el) => { (window as any).__gaAuditClickTarget = el; });
+    await s.page.evaluate(`(${CLICK_PROBE_JS})(window.__gaAuditClickTarget)`);
     s.state.recording = true;
     s.state.clickAt = Date.now();
     await loc.click({ timeout: 5_000, noWaitAfter: true });
@@ -506,6 +519,7 @@ export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target
   }
   const rawHits = [...s.state.hits.values()].map((h) => ({ url: h.url, body: h.body, t: h.t, sources: [...h.sources].sort() }));
   return { mode, error, rawHits, navigations: s.state.navigations, events, dataLayer: s.state.dataLayer,
+    ...(s.state.clickHit ? { clickHit: s.state.clickHit } : {}),
     ...(s.state.blockedCount ? { blockedRequests: s.state.blocked, blockedCount: s.state.blockedCount } : {}) };
 }
 
