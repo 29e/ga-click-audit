@@ -41,6 +41,11 @@ export interface ObservedEvent {
   onOrigin: boolean;
   /** ignoreEvents に該当 */
   ignored: boolean;
+  /**
+   * 遷移停止モードで、クリックから時間が経ってからの別のきっかけ（dataLayer の push）の後に送られ、
+   * 通常モードでは見られなかったイベント。その「きっかけ」の説明（例: "trEventBe（1058ms）"）。判定には使わない
+   */
+  lateTrigger?: string;
 }
 
 export interface DataLayerEntry { t: number; entry: any }

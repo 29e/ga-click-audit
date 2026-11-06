@@ -10,7 +10,7 @@ import YAML from 'yaml';
 import { runAuditWith } from '../src/audit.js';
 import { resolveConfig, type Whitelist } from '../src/config.js';
 import { filterStorageState, registrableDomain } from '../src/session-filter.js';
-import { checkEvent } from '../src/judge.js';
+import { checkEvent, judge } from '../src/judge.js';
 import { parseCollect } from '../src/collect.js';
 import { regexRisk, regexTest, RegexTimeoutError } from '../src/safe-regex.js';
 import { csvToRows, rowsToCsv, rowsToWhitelist, whitelistToRows } from '../src/whitelist-rows.js';
@@ -300,6 +300,32 @@ try {
     assert.equal(r.results.length, 3);
     assert.equal(r.results.filter((x) => x.target.offscreen).length, 2);
     assert.ok(!r.results[0].target.offscreen);
+  });
+  await test('クリックと関係なく時間で送られるイベント（カルーセルの表示計測）を欠損・重複と判定しない', async () => {
+    const r = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4791/autoplay.html', ...quick }), whitelist: null, outputDir: path.join(out, 'autoplay') }, { log: () => {} });
+    const byText = Object.fromEntries(r.results.map((x) => [x.target.text, x]));
+    assert.deepEqual(byText['記事へ'].issues.map((i) => i.code), []);
+    const late = byText['記事へ'].otherEvents.find((e) => e.lateTrigger);
+    assert.ok(late && late.params.content_type === 'banner_impression' && /carousel\.impression/.test(late.lateTrigger!), '表示計測は判定外に入る');
+    // 本当の欠損（タグの発火が遅れて遷移に負ける）は今までどおり見つける
+    assert.deepEqual(byText['遅いキャンペーン'].issues.map((i) => i.code), ['lost_on_navigation']);
+    // clickWindowMs: 0 で除外をやめると、従来どおり誤って欠損・重複になる
+    const off = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4791/autoplay.html', ...quick, clickWindowMs: 0 }), whitelist: null, outputDir: path.join(out, 'autoplay-off') }, { log: () => {}, only: [byText['記事へ'].target.index] });
+    assert.deepEqual(off.results[0].issues.map((i) => i.code).sort(), ['duplicate', 'lost_on_navigation']);
+  });
+  await test('遅れた push の後でも、通常モードで送られていたイベント（まとめ送信）は判定に残す', async () => {
+    const ev = (name: string, t: number, params: Record<string, string> = {}) => ({ name, params, userProps: {}, t, sources: ['network' as const], onOrigin: true, ignored: false });
+    const run = (mode: 'normal' | 'hold', events: ReturnType<typeof ev>[], dl: [number, string][] = []) =>
+      ({ mode, rawHits: [], navigations: [], events, dataLayer: dl.map(([t, event]) => ({ t, entry: { event } })) });
+    const target = { index: 1, selector: 'a', text: 'x' } as any;
+    // 遷移停止モードではクリックのイベントがまとめ送信で1.5秒後に出た。1.1秒後に関係ない push がある
+    const r = judge(target, [run('normal', [ev('click_a', 80, { id: '1' })]), run('hold', [ev('click_a', 1550, { id: '1' }), ev('imp', 1560)], [[50, 'gtm.click'], [1100, 'heartbeat']])], null);
+    assert.deepEqual(r.issues.map((i) => i.code), []);
+    assert.deepEqual(r.checks.map((c) => c.event.name), ['click_a']);
+    assert.deepEqual(r.otherEvents.map((e) => [e.name, e.lateTrigger]), [['imp', 'heartbeat（1100ms）']]);
+    // 遅れた push が無ければ何も外さない（従来どおり欠損として見つける）
+    const r2 = judge(target, [run('normal', []), run('hold', [ev('click_a', 1550)], [[50, 'gtm.click']])], null);
+    assert.deepEqual(r2.issues.map((i) => i.code), ['lost_on_navigation']);
   });
   await test('H1: 記録中の POST は既定で遮断し、退会・削除らしいボタンは押さない', async () => {
     posts.length = 0;

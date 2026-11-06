@@ -46,6 +46,8 @@ const MAX_PARAM_VALUE = 100;
 
 const CLICK_EVENTS = new Set(['gtm.click', 'gtm.linkClick']);
 
+export const DEFAULT_CLICK_WINDOW_MS = 500;
+
 const relevant = (r: RunResult) => r.events.filter((e) => e.onOrigin && !e.ignored);
 
 function countByName(evs: ObservedEvent[]): Map<string, number> {
@@ -117,7 +119,49 @@ export function checkEvent(ev: ObservedEvent, wl: Whitelist | null): { check: Ev
   return { check: { event: ev, known: true, rows }, issues };
 }
 
-export function judge(target: Target, runs: RunResult[], wl: Whitelist | null): TargetResult {
+/** dataLayer は初期スクリプトが50ms間隔で読むので、記録した時刻は実際の push より遅れる。その分の余裕 */
+const DL_POLL_SLACK_MS = 150;
+
+const eventKey = (e: ObservedEvent) => e.name + JSON.stringify(e.params);
+
+function describeEntry(entry: any): string {
+  if (entry && typeof entry === 'object') {
+    if (typeof entry.event === 'string') return entry.event;
+    // gtag('event', 'name', ...) は arguments がそのまま積まれる
+    if (typeof entry[0] === 'string') return `gtag(${[entry[0], entry[1]].filter((x) => typeof x === 'string').join(', ')})`;
+  }
+  return 'dataLayer.push';
+}
+
+/**
+ * 遷移停止モードはページを残したままにするので、カルーセルの自動切り替え・タイマー・表示計測など、
+ * クリックと関係なく時間で送られるイベントまで拾ってしまう。それを基準に入れると、通常モード（すぐ遷移する）で
+ * 「欠損」、遷移停止モードで「1クリックで複数回送信」と誤って判定される。
+ * GA4のイベントは（GTMのトリガーも gtag() も）dataLayer の push をきっかけに送られるので、
+ * クリックから windowMs 以上経ってからの push があれば、それ以降に送られて通常モードで一度も見られなかったイベントは
+ * クリック由来でないとみなして基準から外す。通常モードでも送られていたもの（GA4のまとめ送信で遅れて出たもの等）は外さない。
+ */
+export function splitLateEvents(hold: RunResult, normals: RunResult[], windowMs: number): { base: ObservedEvent[]; late: ObservedEvent[] } {
+  const evs = relevant(hold);
+  const trigger = windowMs > 0 && normals.length ? hold.dataLayer.find((d) => d.t >= windowMs) : undefined;
+  if (!trigger) return { base: evs, late: [] };
+  const inNormal = new Set(normals.flatMap(relevant).map(eventKey));
+  const label = `${describeEntry(trigger.entry)}（${trigger.t}ms）`;
+  const base: ObservedEvent[] = [];
+  const late: ObservedEvent[] = [];
+  for (const e of evs) {
+    if (e.t >= trigger.t - DL_POLL_SLACK_MS && !inNormal.has(eventKey(e))) late.push({ ...e, lateTrigger: label });
+    else base.push(e);
+  }
+  return { base, late };
+}
+
+export interface JudgeOptions {
+  /** クリックからこの時間(ms)以上後の dataLayer の push をきっかけに送られたイベントは、クリック由来とみなさない。0で無効 */
+  clickWindowMs?: number;
+}
+
+export function judge(target: Target, runs: RunResult[], wl: Whitelist | null, opts: JudgeOptions = {}): TargetResult {
   const issues: Issue[] = [];
   const hold = runs.find((r) => r.mode === 'hold');
   const normals = runs.filter((r) => r.mode === 'normal' && !r.error);
@@ -127,7 +171,8 @@ export function judge(target: Target, runs: RunResult[], wl: Whitelist | null): 
   }
 
   // 基準 = 遷移停止モードで観測した内容（失敗していたら通常モードの和集合で代用）
-  const base = hold && !hold.error ? relevant(hold) : normals.flatMap(relevant);
+  const split = hold && !hold.error ? splitLateEvents(hold, normals, opts.clickWindowMs ?? DEFAULT_CLICK_WINDOW_MS) : null;
+  const base = split ? split.base : normals.flatMap(relevant);
   const baseCount = countByName(base);
 
   // 遷移で欠損
@@ -169,7 +214,7 @@ export function judge(target: Target, runs: RunResult[], wl: Whitelist | null): 
       : { level: 'warn', code: 'no_hit', message: 'GA4送信なし・gtm.click もなし → GTMのクリックリスナーが動いていない' });
   }
 
-  const otherEvents = (hold ?? runs[0])?.events.filter((e) => !e.onOrigin || e.ignored) ?? [];
+  const otherEvents = [...((hold ?? runs[0])?.events.filter((e) => !e.onOrigin || e.ignored) ?? []), ...(split?.late ?? [])];
   const navigations = [...new Set(runs.flatMap((r) => r.navigations.map((n) => (n.popup ? `[別タブ] ${n.url}` : n.url))))];
   const status: Status = issues.some((i) => i.level === 'ng') ? 'ng' : issues.some((i) => i.level === 'warn') ? 'warn' : 'ok';
   return { target, status, issues, checks, otherEvents, gtmClick, navigations, runs };

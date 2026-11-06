@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>デモ: 自動で切り替わるカルーセル</title>
+<script src="mini-gtm.js"></script>
+</head>
+<body>
+<p>上部のバナーが自動で切り替わり、そのたびに表示計測（インプレッション）が送られるページ</p>
+<a href="next.html?id=A001" data-ga-event="select_content" data-ga-params='{"content_type":"article","item_id":"A001"}'>記事へ</a>
+<a href="next.html?campaign=1" data-ga-event="select_content" data-ga-delay="400" data-ga-params='{"content_type":"campaign","item_id":"C01"}'>遅いキャンペーン</a>
+<script>
+// カルーセルの表示計測: クリックと関係なく、時間が来ると dataLayer に積んでから同じ名前のイベントを送る。
+// 実際のサイトでは数秒おきだが、テストで毎回再現できるようにクリックの1.1秒後に出す
+document.addEventListener('click', function () {
+  setTimeout(function () {
+    window.dataLayer.push({ event: 'carousel.impression' });
+    navigator.sendBeacon('/g/collect?v=2&tid=G-DEMO000000&cid=1234567890.1700000000&_s=900&en=select_content&ep.content_type=banner_impression&ep.item_id=B1');
+  }, 1100);
+});
+</script>
+</body>
+</html>

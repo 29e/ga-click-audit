@@ -179,7 +179,7 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
       issueCount: r.issues.length,
       issues: clip(r.issues.map((i) => `[${LEVEL_LABEL[i.level]}] ${i.message}`).join('\n')),
       gtm: r.gtmClick ? 'あり' : 'なし',
-      other: clip([...new Set(r.otherEvents.map((e) => `${e.name}${e.onOrigin ? '' : '（他）'}`))].join('\n')),
+      other: clip([...new Set(r.otherEvents.map((e) => `${e.name}${e.lateTrigger ? '（クリック後の別のきっかけ）' : e.onOrigin ? '' : '（他）'}`))].join('\n')),
       blocked: r.runs.reduce((a, x) => a + (x.blockedCount ?? 0), 0) || undefined,
       selector: clip(t.selector),
     });

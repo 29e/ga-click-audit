@@ -42,6 +42,11 @@ export interface AuditConfig {
   waitAfterClickMs: number;
   /** 待ち時間の後、ページが隠れた合図を出して送信を吐き出させ、さらに待つ時間(ms)。0で無効 */
   flushWaitMs: number;
+  /**
+   * クリックからこの時間(ms)以上後の dataLayer の push（カルーセルの自動切り替え・タイマー等）をきっかけに送られ、
+   * 通常モードでは見られなかったイベントは、クリック由来とみなさず判定から外す。0で無効
+   */
+  clickWindowMs: number;
   /** 通常モード（実際のユーザーと同じ条件）でのクリック回数。遷移時の欠損はたまにしか起きないので複数回推奨 */
   normalRuns: number;
   /** 並列に動かすブラウザコンテキスト数 */
@@ -150,6 +155,7 @@ const DEFAULTS: Omit<AuditConfig, 'url' | 'whitelist'> = {
   settleMs: 500,
   waitAfterClickMs: 1500,
   flushWaitMs: 1000,
+  clickWindowMs: 500,
   normalRuns: 1,
   concurrency: 4,
   blockSend: true,

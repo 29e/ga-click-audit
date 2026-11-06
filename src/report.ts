@@ -39,7 +39,8 @@ function eventTable(r: TargetResult): string {
 
 function others(evs: ObservedEvent[]): string {
   if (!evs.length) return '';
-  return `<div class="muted small">判定外: ${evs.map((e) => `${esc(e.name)}${e.onOrigin ? '' : '（遷移先）'}`).join(', ')}</div>`;
+  const why = (e: ObservedEvent) => e.lateTrigger ? `（クリック後の別のきっかけ ${esc(e.lateTrigger)} の後に送信）` : e.onOrigin ? '' : '（遷移先）';
+  return `<div class="muted small">判定外: ${evs.map((e) => `${esc(e.name)}${why(e)}`).join(', ')}</div>`;
 }
 
 function card(r: TargetResult, crop: Buffer | undefined): string {
