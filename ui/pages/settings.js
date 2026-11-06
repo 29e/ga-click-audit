@@ -99,7 +99,12 @@ export function settingsTab(root, p) {
     err(f.loginCheck, f.loginCheck.value.trim() && !validSel(f.loginCheck.value) ? 'CSSセレクタとして読めません' : '');
     err(f.loginUrlPattern, f.loginUrlPattern.value.trim() && !validRe(f.loginUrlPattern.value) ? '正規表現として読めません' : '');
     err(f.user, f.authOn.checked && !f.user.value.trim() ? 'ユーザー名を入れてください' : '');
-    err(f.pass, f.authOn.checked && !f.pass.value && !(p && p.passwordSet && basic) ? 'パスワードを入れてください' : '');
+    // 保存済みのパスワードを引き継げるのは、認証の送信先（オリジン）とユーザー名が変わっていないときだけ（サーバー側でも同じ検査をする）
+    const destOf = (url, origin) => { try { return new URL(origin || url).origin; } catch { return null; } };
+    const saved = !!(p && p.passwordSet && basic);
+    const reusable = saved && destOf(u, f.origin.value.trim()) !== null && destOf(u, f.origin.value.trim()) === destOf(c.url, basic.origin) && f.user.value.trim() === basic.username;
+    err(f.pass, f.authOn.checked && !f.pass.value && !reusable
+      ? (saved ? '対象URL・認証の送信先・ユーザー名を変えたので、パスワードを入れ直してください（保存済みのパスワードは別のホストに送りません）' : 'パスワードを入れてください') : '');
     const local = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])[:/]/.test(u);
     hostWarn.style.display = u && !local && !lines(f.allowHosts.value).length ? '' : 'none';
     return ok;

@@ -1,6 +1,6 @@
 // 管理画面サーバーの起動確認（パスの扱いが OS で変わるので Windows でも回す）
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,6 +53,81 @@ try {
     const demo = await fetch(`${B}/demo-site/index.html`);
     assert.equal(demo.status, 200);
   });
+  const put = (id: string, body: unknown) => fetch(`${B}/api/projects/${id}`, { method: 'PUT', headers: json, body: JSON.stringify(body) });
+  const mk = async (config: unknown) => (await (await fetch(`${B}/api/projects`, { method: 'POST', headers: json, body: JSON.stringify({ name: 't', config }) })).json());
+  await test('L1: 全レスポンスに X-Frame-Options と frame-ancestors が付く', async () => {
+    for (const p of ['/', '/api/status', '/ui/app.js']) {
+      const r = await fetch(`${B}${p}`);
+      assert.equal(r.headers.get('x-frame-options'), 'SAMEORIGIN', p);
+      assert.equal(r.headers.get('content-security-policy'), "frame-ancestors 'self'", p);
+    }
+  });
+  await test('L5: レポートは sandbox の CSP 付きで返し、$ を含む名前でも二重にならない', async () => {
+    const id = 'abc123def456';
+    await mkdir(path.join(data, 'runs', id), { recursive: true });
+    await writeFile(path.join(data, 'runs', id, 'meta.json'), JSON.stringify({ id, projectId: 'aaaaaa', projectName: "a$'b$&c", url: 'http://x/', startedAt: new Date().toISOString(), status: 'done', usedWhitelist: false }));
+    await writeFile(path.join(data, 'runs', id, 'index.html'), '<html><head></head><body><main>REPORT</main></body></html>');
+    const r = await fetch(`${B}/runs/${id}/report`);
+    const csp = r.headers.get('content-security-policy') ?? '';
+    assert.match(csp, /^sandbox allow-scripts /);
+    assert.match(csp, /allow-top-navigation-by-user-activation/);
+    assert.match(csp, /default-src 'none'/);
+    assert.match(csp, /frame-ancestors 'self'/);
+    const html = await r.text();
+    assert.ok(html.includes("a$'b$&amp;c"));
+    assert.equal(html.split('REPORT').length, 2, '本文が二重になっていない');
+    const e = await fetch(`${B}/runs/${id}/report?embed=1`);
+    assert.match(e.headers.get('content-security-policy') ?? '', /^sandbox /);
+  });
+  await test('M1: URL・送信先・ユーザー名を変えたら保存済みパスワードを引き継がない', async () => {
+    const cfg = (url: string, user = 'u', origin?: string) => ({ url, auth: { basic: { username: user, password: '', origin } } });
+    const a = `http://127.0.0.1:${PORT}/demo-site/index.html`;
+    const p = await (await fetch(`${B}/api/projects`, { method: 'POST', headers: json, body: JSON.stringify({ name: 't', config: { url: a, auth: { basic: { username: 'u', password: 'S3cret' } } } }) })).json();
+    assert.equal(p.passwordSet, true);
+    assert.equal(p.config.auth.basic.password, '');
+    // 同じ送信先なら（パス違いでも）引き継ぐ
+    const ok = await put(p.id, { config: cfg(`http://127.0.0.1:${PORT}/other.html`) });
+    assert.equal(ok.status, 200);
+    assert.equal((await ok.json()).passwordSet, true);
+    const file = path.join(data, 'projects', `${p.id}.json`);
+    assert.equal(JSON.parse(await readFile(file, 'utf8')).config.auth.basic.password, 'S3cret');
+    // 別オリジン・送信先の変更・ユーザー名の変更は拒否
+    for (const c of [cfg(`http://localhost:${PORT}/x`), cfg(a, 'u', 'http://evil.example'), cfg(a, 'other')]) {
+      const r = await put(p.id, { config: c });
+      assert.equal(r.status, 400, JSON.stringify(c));
+      assert.match((await r.json()).error, /パスワードを入れ直して/);
+    }
+    // 保存済みの値は変わっていない。パスワードを入れ直せば保存できる
+    assert.equal(JSON.parse(await readFile(file, 'utf8')).config.auth.basic.password, 'S3cret');
+    const re = await put(p.id, { config: { url: `http://localhost:${PORT}/x`, auth: { basic: { username: 'u', password: 'new' } } } });
+    assert.equal(re.status, 200);
+    assert.equal(JSON.parse(await readFile(file, 'utf8')).config.auth.basic.password, 'new');
+  });
+  await test('M2: ホワイトリストの __proto__ 等は PUT / CSV 取り込みで 400', async () => {
+    const p = await mk({ url: `http://127.0.0.1:${PORT}/` });
+    const wl = (rows: unknown) => fetch(`${B}/api/projects/${p.id}/whitelist`, { method: 'PUT', headers: json, body: JSON.stringify({ enabled: true, rows }) });
+    assert.equal((await wl([{ event: '__proto__', param: 'x', kind: 'required', values: '/x/' }])).status, 400);
+    assert.equal((await wl([{ event: 'e', param: 'constructor', kind: 'required', values: '' }])).status, 400);
+    const c = await fetch(`${B}/api/whitelist/csv-parse`, { method: 'POST', headers: json, body: JSON.stringify({ csv: 'event,param,kind,values\r\nprototype,x,required,\r\n' }) });
+    assert.equal(c.status, 400);
+    assert.equal((await wl([{ event: 'ok', param: 'x', kind: 'required', values: '' }])).status, 200);
+    // 別の設定の判定が汚染されていない
+    const q = await mk({ url: `http://127.0.0.1:${PORT}/` });
+    const g = await (await fetch(`${B}/api/projects/${q.id}/whitelist`)).json();
+    assert.deepEqual(g.rows, []);
+  });
+  await test('L2: CSV 書き出しは数式セルを無害化する', async () => {
+    const r = await fetch(`${B}/api/whitelist/csv-export`, { method: 'POST', headers: json, body: JSON.stringify({ rows: [{ event: '=1+1', param: '@x', kind: 'required', values: '' }] }) });
+    const t = await r.text();
+    assert.ok(t.includes("'=1+1,'@x,required"), t);
+  });
+  if (process.platform !== 'win32') {
+    await test('M3: data/ のファイルは本人だけ、ディレクトリも本人だけ（0600 / 0700）', async () => {
+      const p = await mk({ url: `http://127.0.0.1:${PORT}/` });
+      assert.equal((await stat(path.join(data, 'projects', `${p.id}.json`))).mode & 0o077, 0);
+      assert.equal((await stat(path.join(data, 'projects'))).mode & 0o077, 0);
+    });
+  }
 } finally {
   child.kill();
   await rm(data, { recursive: true, force: true });

@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import YAML from 'yaml';
 import { runAuditWith } from '../src/audit.js';
 import { resolveConfig, type Whitelist } from '../src/config.js';
+import { filterStorageState, registrableDomain } from '../src/session-filter.js';
 import { checkEvent } from '../src/judge.js';
 import { parseCollect } from '../src/collect.js';
 import { csvToRows, rowsToCsv, rowsToWhitelist, whitelistToRows } from '../src/whitelist-rows.js';
@@ -238,6 +239,18 @@ try {
     const csv = rowsToCsv(rows);
     assert.ok(csv.includes('"\'=HYPERLINK(') && csv.includes(",'+cmd,") && csv.includes(",'@SUM(1)"), csv);
     assert.deepEqual(csvToRows(csv), rows);
+  });
+  await test('M3: ログイン状態の保存は対象サイトの登録ドメインだけに絞る', async () => {
+    assert.equal(registrableDomain('a.example.co.jp'), 'example.co.jp');
+    assert.equal(registrableDomain('.www.example.com'), 'example.com');
+    assert.equal(registrableDomain('127.0.0.1'), '127.0.0.1');
+    assert.equal(registrableDomain('localhost'), 'localhost');
+    const ck = (domain: string) => ({ name: 'n', value: 'v', domain, path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' as const });
+    const st = { cookies: [ck('.example.co.jp'), ck('www.example.co.jp'), ck('login.example.co.jp'), ck('accounts.idp.example'), ck('.tag.example.net')], origins: [{ origin: 'https://www.example.co.jp', localStorage: [] }, { origin: 'https://accounts.idp.example', localStorage: [] }] };
+    const r = filterStorageState(st, ['www.example.co.jp', 'cdn.tag.example.net', '']);
+    assert.deepEqual(r.state.cookies.map((c) => c.domain), ['.example.co.jp', 'www.example.co.jp', 'login.example.co.jp', '.tag.example.net']);
+    assert.deepEqual(r.state.origins.map((o) => o.origin), ['https://www.example.co.jp']);
+    assert.deepEqual(r.dropped, { cookies: 1, origins: 1 });
   });
   await test('CSV: 書き出し→読み込みでホワイトリストが一致（日本語の区分・BOMも可）', async () => {
     const rows = whitelistToRows(wl);

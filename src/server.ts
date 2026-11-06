@@ -12,6 +12,7 @@ import { AuditCancelled, runAuditWith, type Phase } from './audit.js';
 import { launchBrowser } from './browser.js';
 import { contextBaseOptions } from './runner.js';
 import { resolveConfig, type Whitelist } from './config.js';
+import { filterStorageState } from './session-filter.js';
 import { isDevice, type DeviceChoice } from './devices.js';
 import { diffRuns, type RunResultsFile } from './diff.js';
 import {
@@ -116,8 +117,11 @@ async function saveCapture(pr: Project) {
   const c = captures.get(pr.id);
   if (!c || c.closed) throw new HttpError(409, 'ログイン用のブラウザが開いていません（閉じられたか時間切れです）。もう一度「ブラウザでログインして保存」から始めてください');
   // ウィンドウを閉じていてもコンテキストが生きていれば保存できる
-  const storageState = await c.ctx.storageState();
-  pr.session = { storageState, savedAt: new Date().toISOString(), device: c.device };
+  const config = resolveConfig(pr.config);
+  const hostOf = (u?: string) => { try { return u ? new URL(u).hostname : ''; } catch { return ''; } };
+  const hosts = [hostOf(config.url), hostOf(config.login?.url), ...(config.network.allowHosts ?? [])];
+  const { state: storageState, dropped } = filterStorageState(await c.ctx.storageState(), hosts);
+  pr.session = { storageState, savedAt: new Date().toISOString(), device: c.device, dropped };
   pr.updatedAt = new Date().toISOString();
   await saveProject(pr);
   await stopCapture(pr.id);
@@ -138,6 +142,8 @@ function sessionInfo(p: Project) {
     /** いちばん早く切れる Cookie の期限（無期限・セッションCookieのみなら null） */
     earliestExpiry: exp.length ? new Date(Math.min(...exp) * 1000).toISOString() : null,
     hasSessionCookies: cookies.some((c) => c.expires <= 0),
+    /** 対象サイト以外として保存しなかった Cookie / localStorage の件数 */
+    dropped: s.dropped ?? null,
   };
 }
 
@@ -156,8 +162,16 @@ function publicProject(p: Project) {
 
 function mergeConfig(prev: ProjectConfig | undefined, next: ProjectConfig): ProjectConfig {
   const basic = next.auth?.basic;
-  // パスワード欄が空なら前の値を残す（画面には返していないため）
-  if (basic && !basic.password && prev?.auth?.basic?.password) basic.password = prev.auth.basic.password;
+  const prevBasic = prev?.auth?.basic;
+  // パスワード欄が空なら前の値を残す（画面には返していないため）。
+  // ただし送信先（対象URLのオリジン / 認証の送信先オリジン）やユーザー名が変わったときは引き継がない
+  // （保存済みのパスワードを別のホストへ送らせないため）
+  if (basic && !basic.password && prevBasic?.password) {
+    const dest = (c: ProjectConfig, b: { origin?: string }) => { try { return new URL(b.origin || c.url || '').origin; } catch { return null; } };
+    const a = prev && dest(prev, prevBasic), z = dest(next, basic);
+    if (a && z && a === z && prevBasic.username === basic.username) basic.password = prevBasic.password;
+    else throw new HttpError(400, '対象URL・認証の送信先・ユーザー名が変わったため、保存済みのパスワードは使えません。パスワードを入れ直してください');
+  }
   resolveConfig(next); // 検証だけ
   return next;
 }
@@ -185,11 +199,17 @@ async function body<T>(req: IncomingMessage): Promise<T> {
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) as T; } catch { throw new HttpError(400, 'JSONが不正です'); }
 }
 
-function send(res: ServerResponse, status: number, data: unknown, type = 'application/json; charset=utf-8') {
+function send(res: ServerResponse, status: number, data: unknown, type = 'application/json; charset=utf-8', extraHeaders: Record<string, string> = {}) {
   const buf = typeof data === 'string' || Buffer.isBuffer(data) ? data : JSON.stringify(data);
-  res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+  res.writeHead(status, {
+    'content-type': type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
+    // 他サイトの iframe に埋め込まれてクリックさせられる（クリックジャッキング）のを防ぐ
+    'x-frame-options': 'SAMEORIGIN', 'content-security-policy': "frame-ancestors 'self'", ...extraHeaders,
+  });
   res.end(buf);
 }
+
+const REPORT_CSP = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation; default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'self'";
 
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -243,12 +263,13 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
         + (meta ? `<a href="/#/p/${meta.projectId}" style="color:#c8cdd6;text-decoration:none">${esc(meta.projectName)}</a>`
           + `<a href="/#/run/${meta.id}" style="color:#c8cdd6;text-decoration:none">この実行を管理画面で開く</a>` : '')
         + `<span style="margin-left:auto;opacity:.6">GA Click Audit</span></nav>`;
-      html = html.replace(/<body>/, `<body>${bar}`);
+      html = html.replace(/<body>/, () => `<body>${bar}`);
     } else {
       // 管理画面に埋め込むときは、見出しと日時（外側の見出しと重複）を隠して絞り込みだけ残す
-      html = html.replace('</head>', '<style>header h1, header > .small { display: none } header { padding-top: 10px }</style></head>');
+      html = html.replace('</head>', () => '<style>header h1, header > .small { display: none } header { padding-top: 10px }</style></head>');
     }
-    return send(res, 200, html, 'text/html; charset=utf-8');
+    // レポートは監査対象ページ由来の文字列を含むので、sandbox（不透明オリジン）で管理画面のAPIを叩けないようにする（多層防御）
+    return send(res, 200, html, 'text/html; charset=utf-8', { 'content-security-policy': REPORT_CSP });
   }
 
   // ---- API ----
@@ -324,7 +345,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     if (m === 'GET') return send(res, 200, { enabled: !!pr.whitelist, allowUnlistedParams: !!pr.whitelist?.allowUnlistedParams, rows: whitelistToRows(pr.whitelist) });
     if (m === 'PUT') {
       const b = await body<{ enabled: boolean; allowUnlistedParams?: boolean; rows: WhitelistRow[] }>(req);
-      pr.whitelist = b.enabled ? rowsToWhitelist(b.rows ?? [], !!b.allowUnlistedParams) : null;
+      try { pr.whitelist = b.enabled ? rowsToWhitelist(Array.isArray(b.rows) ? b.rows : [], !!b.allowUnlistedParams) : null; } catch (e: any) { throw new HttpError(400, e.message); }
       pr.updatedAt = new Date().toISOString();
       await saveProject(pr);
       return send(res, 200, { enabled: !!pr.whitelist, allowUnlistedParams: !!pr.whitelist?.allowUnlistedParams, rows: whitelistToRows(pr.whitelist) });

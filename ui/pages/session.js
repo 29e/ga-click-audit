@@ -25,6 +25,7 @@ export function sessionPanel(p) {
     box.replaceChildren(
       s ? h('div', { class: expired ? 'notice' : 'info' }, icon(expired ? 'alert' : 'key'), h('div', { style: 'flex:1' },
         h('div', {}, h('b', {}, expired ? 'ログイン状態の期限が切れているかもしれません' : 'ログイン状態を保存済み'), ` ・ ${fmtDate(s.savedAt, true)}（${DEVICE[s.device] || s.device}）`),
+        s.dropped && (s.dropped.cookies || s.dropped.origins) ? h('div', { class: 'small muted' }, `対象サイト以外（ログインに使った他サイトなど）の Cookie ${s.dropped.cookies}件・localStorage ${s.dropped.origins}件は、安全のため保存していません`) : null,
         h('div', { class: 'small muted' }, `Cookie ${s.cookies}件 ・ ${s.domains.join(', ') || 'ドメインなし'}`),
         h('div', { class: 'small muted' }, s.earliestExpiry ? `いちばん早く切れるCookie: ${fmtDate(s.earliestExpiry, true)}` : '期限つきのCookieはありません',
           s.hasSessionCookies ? '（サイト側の期限で切れることもあります）' : ''),

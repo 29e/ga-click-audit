@@ -36,7 +36,7 @@ export async function runPage(root, runId, tab) {
     return;
   }
   if (tab === 'diff') return diffView(body, runId);
-  body.append(h('iframe', { class: 'report-frame', src: `/runs/${runId}/report?embed=1`, title: 'レポート' }));
+  body.append(h('iframe', { class: 'report-frame', sandbox: 'allow-scripts', src: `/runs/${runId}/report?embed=1`, title: 'レポート' }));
 }
 
 async function diffView(body, runId) {

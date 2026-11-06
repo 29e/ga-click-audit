@@ -25,6 +25,8 @@ export interface SavedSession {
   savedAt: string;
   /** 保存したときの端末（サイトによってはUAとセッションが結びつく） */
   device: string;
+  /** 保存時に対象サイト以外として捨てた Cookie / localStorage の件数 */
+  dropped?: { cookies: number; origins: number };
 }
 
 export interface Project {
@@ -63,14 +65,15 @@ const safeId = (id: string) => {
 };
 
 async function writeJson(file: string, data: unknown) {
-  await mkdir(path.dirname(file), { recursive: true });
+  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.tmp`;
-  await writeFile(tmp, JSON.stringify(data, null, 2));
+  // 設定・ログイン状態（Cookie）が入るので本人だけが読めるようにする（Windows では無視される）
+  await writeFile(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
   try {
     await rename(tmp, file);
   } catch {
     // Windows でウイルス対策ソフト等がファイルを掴んでいると置き換えに失敗することがある
-    await writeFile(file, JSON.stringify(data, null, 2));
+    await writeFile(file, JSON.stringify(data, null, 2), { mode: 0o600 });
     await rm(tmp, { force: true });
   }
 }
@@ -79,7 +82,7 @@ async function readJson<T>(file: string): Promise<T | null> {
 }
 
 export async function listProjects(): Promise<Project[]> {
-  await mkdir(PROJECTS, { recursive: true });
+  await mkdir(PROJECTS, { recursive: true, mode: 0o700 });
   const files = (await readdir(PROJECTS)).filter((f) => f.endsWith('.json'));
   const out = (await Promise.all(files.map((f) => readJson<Project>(path.join(PROJECTS, f))))).filter(Boolean) as Project[];
   return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -95,7 +98,7 @@ export const runDir = (runId: string) => path.join(RUNS, safeId(runId));
 export async function saveRunMeta(m: RunMeta) { await writeJson(path.join(runDir(m.id), 'meta.json'), m); }
 export const getRunMeta = (runId: string) => readJson<RunMeta>(path.join(runDir(runId), 'meta.json'));
 export async function listRuns(projectId?: string): Promise<RunMeta[]> {
-  await mkdir(RUNS, { recursive: true });
+  await mkdir(RUNS, { recursive: true, mode: 0o700 });
   const dirs = await readdir(RUNS);
   const metas = (await Promise.all(dirs.map((d) => readJson<RunMeta>(path.join(RUNS, d, 'meta.json'))))).filter(Boolean) as RunMeta[];
   return metas.filter((m) => !projectId || m.projectId === projectId).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
