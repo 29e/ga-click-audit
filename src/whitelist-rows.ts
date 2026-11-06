@@ -8,6 +8,12 @@ import type { Whitelist } from './config.js';
 export type RowKind = 'required' | 'optional' | 'global';
 export interface WhitelistRow { event: string; param: string; kind: RowKind; values: string }
 
+/** オブジェクトのキーに使うと Object.prototype を汚染しうる名前 */
+const FORBIDDEN_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
+const checkName = (kind: string, v: string) => {
+  if (FORBIDDEN_NAMES.has(v)) throw new Error(`${kind}「${v}」は使えない名前です（__proto__ / constructor / prototype）`);
+};
+
 const valuesToText = (v: string[] | { pattern: string } | undefined): string =>
   !v ? '' : Array.isArray(v) ? v.join('|') : `/${v.pattern}/`;
 
@@ -25,17 +31,20 @@ export function whitelistToRows(wl: Whitelist | null): WhitelistRow[] {
   for (const [event, spec] of Object.entries(wl.events ?? {})) {
     const params = [...(spec.required ?? []).map((p) => [p, 'required'] as const), ...(spec.optional ?? []).map((p) => [p, 'optional'] as const)];
     if (!params.length) rows.push({ event, param: '', kind: 'required', values: '' });
-    for (const [param, kind] of params) rows.push({ event, param, kind, values: valuesToText(spec.values?.[param]) });
+    for (const [param, kind] of params) rows.push({ event, param, kind, values: valuesToText(spec.values && Object.hasOwn(spec.values, param) ? spec.values[param] : undefined) });
   }
   return rows;
 }
 
 export function rowsToWhitelist(rows: WhitelistRow[], allowUnlistedParams = false): Whitelist {
-  const wl: Whitelist = { globalParams: [], allowUnlistedParams, events: {} };
+  // events / values は prototype を持たない入れ物にして、イベント名・パラメータ名で汚染されないようにする
+  const wl: Whitelist = { globalParams: [], allowUnlistedParams, events: Object.create(null) };
   for (const raw of rows) {
-    const event = raw.event.trim();
-    const param = raw.param.trim();
+    const event = String(raw.event ?? '').trim();
+    const param = String(raw.param ?? '').trim();
     if (!event) continue;
+    checkName('イベント名', event);
+    checkName('パラメータ名', param);
     if (event === '*' || raw.kind === 'global') {
       if (param && !wl.globalParams!.includes(param)) wl.globalParams!.push(param);
       continue;
@@ -46,7 +55,7 @@ export function rowsToWhitelist(rows: WhitelistRow[], allowUnlistedParams = fals
     const list = (spec[kind] ??= []);
     if (!list.includes(param)) list.push(param);
     const v = textToValues(raw.values ?? '');
-    if (v) (spec.values ??= {})[param] = v;
+    if (v) (spec.values ??= Object.create(null))[param] = v;
   }
   return wl;
 }
@@ -59,6 +68,10 @@ export function mergeRows(base: WhitelistRow[], add: WhitelistRow[]): WhitelistR
 }
 
 // ---- CSV ----
+
+const FORMULA_START = /^[=+\-@\t\r]/;
+/** rowsToCsv が付けた先頭の ' だけを外す（元の値が ' で始まる普通の文字列ならそのまま） */
+const unescapeFormula = (v: string) => (v.startsWith("'") && FORMULA_START.test(v.slice(1)) ? v.slice(1) : v);
 
 const HEADER = ['event', 'param', 'kind', 'values'];
 const KIND_ALIASES: Record<string, RowKind> = {
@@ -109,17 +122,24 @@ export function csvToRows(text: string): WhitelistRow[] {
     const kindRaw = (ik >= 0 ? r[ik] ?? '' : '').trim().toLowerCase();
     const kind = KIND_ALIASES[kindRaw] ?? (kindRaw === '' ? 'required' : undefined);
     if (!kind) throw new Error(`CSV ${n + (hasHeader ? 2 : 1)} 行目: 区分「${kindRaw}」は required / optional / global（必須 / 任意 / 共通）のどれかにしてください`);
+    const event = unescapeFormula(ie >= 0 ? r[ie] ?? '' : '').trim();
+    const param = unescapeFormula(ip >= 0 ? r[ip] ?? '' : '').trim();
+    try { checkName('イベント名', event); checkName('パラメータ名', param); } catch (e: any) { throw new Error(`CSV ${n + (hasHeader ? 2 : 1)} 行目: ${e.message}`); }
     return {
-      event: (ie >= 0 ? r[ie] ?? '' : '').trim(),
-      param: (ip >= 0 ? r[ip] ?? '' : '').trim(),
+      event,
+      param,
       kind,
-      values: (iv >= 0 ? r[iv] ?? '' : '').trim(),
+      values: unescapeFormula(iv >= 0 ? r[iv] ?? '' : '').trim(),
     };
   }).filter((r) => r.event);
 }
 
 export function rowsToCsv(rows: WhitelistRow[]): string {
-  const esc = (v: string) => (/[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+  // Excel で開いたときに数式として評価されないよう、= + - @ タブ CR で始まるセルの先頭に ' を付ける（読み込み時に外す）
+  const esc = (raw: string) => {
+    const v = FORMULA_START.test(raw) ? `'${raw}` : raw;
+    return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+  };
   // Excel で文字化けしないよう BOM を付ける
   return '﻿' + [HEADER, ...rows.map((r) => [r.event, r.param, r.kind, r.values])].map((l) => l.map(esc).join(',')).join('\r\n') + '\r\n';
 }

@@ -40,6 +40,9 @@ export interface TargetResult {
   runs: RunResult[];
 }
 
+/** GA4 のパラメータ値の上限（文字数） */
+const MAX_PARAM_VALUE = 100;
+
 const CLICK_EVENTS = new Set(['gtm.click', 'gtm.linkClick']);
 
 const relevant = (r: RunResult) => r.events.filter((e) => e.onOrigin && !e.ignored);
@@ -56,7 +59,7 @@ export function checkEvent(ev: ObservedEvent, wl: Whitelist | null): { check: Ev
     const rows = Object.entries(ev.params).sort(([a], [b]) => a.localeCompare(b)).map(([name, value]) => ({ name, value, role: 'observed' as const, ok: true }));
     return { check: { event: ev, known: true, rows }, issues: [] };
   }
-  const spec = wl.events[ev.name];
+  const spec = Object.hasOwn(wl.events, ev.name) ? wl.events[ev.name] : undefined;
   const issues: Issue[] = [];
   if (!spec) {
     issues.push({ level: 'ng', code: 'unknown_event', event: ev.name, message: `未登録のイベント名「${ev.name}」` });
@@ -74,11 +77,17 @@ export function checkEvent(ev: ObservedEvent, wl: Whitelist | null): { check: Ev
     if (role === 'unlisted' && !wl.allowUnlistedParams) {
       issues.push({ level: 'ng', code: 'unlisted_param', event: ev.name, message: `${ev.name}: 登録外のパラメータ「${name}」` });
     }
-    const rule = spec.values?.[name];
+    const rule = spec.values && Object.hasOwn(spec.values, name) ? spec.values[name] : undefined;
     if (rule) {
       const s = String(value);
-      const valid = Array.isArray(rule) ? rule.map(String).includes(s) : new RegExp(rule.pattern).test(s);
-      if (!valid) {
+      // 正規表現は監査対象が送った値に対して動かすので、GA4のパラメータ値の上限を超えるものは実行せずNGにする（ReDoS対策）
+      const tooLong = !Array.isArray(rule) && s.length > MAX_PARAM_VALUE;
+      const valid = tooLong ? false : Array.isArray(rule) ? rule.map(String).includes(s) : new RegExp(rule.pattern).test(s);
+      if (tooLong) {
+        ok = false;
+        note = `値が長すぎます（${s.length}文字。GA4の上限は${MAX_PARAM_VALUE}文字）`;
+        issues.push({ level: 'ng', code: 'invalid_value', event: ev.name, message: `${ev.name}: 「${name}」の値が長すぎる（${s.length}文字。GA4の上限は${MAX_PARAM_VALUE}文字）` });
+      } else if (!valid) {
         ok = false;
         note = Array.isArray(rule) ? `許可値: ${rule.join(', ')}` : `パターン: ${rule.pattern}`;
         issues.push({ level: 'ng', code: 'invalid_value', event: ev.name, message: `${ev.name}: 「${name}」の値「${s}」が許可されていない（${note}）` });

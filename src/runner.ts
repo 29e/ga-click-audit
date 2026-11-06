@@ -67,6 +67,12 @@ interface RawHit {
 
 const MARK_COLOR = '#e6194b';
 
+/** ページ内フック（__gaAuditReport）から受け取るデータの上限。監査対象ページ（広告iframe含む）が自由に送れるので Node 側で抑える */
+const MAX_STR = 64 * 1024;
+const MAX_DL_JSON = 16 * 1024;
+const MAX_DL_ENTRIES = 500;
+const MAX_HITS = 500;
+
 /**
  * GA4送信の監視・遷移の保留・dataLayerフックを仕込んだブラウザコンテキストを作る。
  * 監視は page ではなく context に付けるので、遷移や別タブをまたいでも記録が消えない。
@@ -90,13 +96,15 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
   };
   const matchers = cfg.collect.pathPatterns.map((p) => new RegExp(p));
   const isCollect = (u: string) => {
-    try { return matchers.some((r) => r.test(new URL(u).pathname)); } catch { return false; }
+    try { return matchers.some((r) => r.test(new URL(u).pathname.slice(0, 2048))); } catch { return false; }
   };
   const addHit = (url: string, body: string | null, source: HitSource, origin: boolean) => {
     if (!state.recording) return;
+    if (typeof url !== 'string' || url.length > MAX_STR || (body !== null && (typeof body !== 'string' || body.length > MAX_STR))) return;
     // gtag の送信には連番(_s)が入るので、本当の重複送信は別キーになる。同じキー＝同じ送信を別経路で見たもの
     const key = `${url}\n${body ?? ''}`;
     let h = state.hits.get(key);
+    if (!h && state.hits.size >= MAX_HITS) return;
     if (!h) { h = { url, body, t: Date.now() - state.clickAt, sources: new Set() }; state.hits.set(key, h); }
     h.sources.add(source);
     if (source === 'page-hook') h.hookOrigin = !!h.hookOrigin || origin;
@@ -108,10 +116,29 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
     return (pg ? pg === state.mainPage : true) && state.docEpoch === 0;
   };
 
-  await ctx.exposeBinding('__gaAuditReport', (_src, p: any) => {
-    if (!state.recording || !p) return;
-    if (p.kind === 'hit' && p.url) addHit(p.url, p.body ?? null, 'page-hook', p.docId === state.originDocId);
-    else if (p.kind === 'dl') state.dataLayer.push({ t: Date.now() - state.clickAt, entry: p.entry });
+  // binding は全フレーム（クロスオリジンの広告iframeも）に公開されるので、受け取る値は型・大きさ・件数を検査する。
+  // サブフレームからの報告は無視する。クリックで開いた別タブ（popup）のメインフレームからの 'hit' は
+  // 従来どおり受ける（docId がクリック元と違うので「遷移先ページ由来」として扱われ、判定には使われない）。
+  // 'dl'（dataLayer）は判定の材料になるので、クリック元のメインタブのメインフレームからだけ受ける。
+  await ctx.exposeBinding('__gaAuditReport', (src, p: any) => {
+    try {
+      if (!state.recording || !p || typeof p !== 'object') return;
+      let isMain = false;
+      try { isMain = src.frame === src.page.mainFrame(); } catch { /* ページが閉じた */ }
+      if (!isMain) return;
+      if (p.kind === 'hit') {
+        if (typeof p.url !== 'string' || !p.url) return;
+        if (p.body != null && typeof p.body !== 'string') return;
+        addHit(p.url, p.body ?? null, 'page-hook', typeof p.docId === 'string' && p.docId === state.originDocId);
+      } else if (p.kind === 'dl') {
+        if (src.page !== state.mainPage || state.dataLayer.length >= MAX_DL_ENTRIES) return;
+        let json: string | undefined;
+        try { json = JSON.stringify(p.entry); } catch { /* 循環参照等 */ }
+        const size = json?.length ?? 0;
+        const entry = json === undefined ? { __truncated: true, size: 0 } : size > MAX_DL_JSON ? { __truncated: true, size } : p.entry;
+        state.dataLayer.push({ t: Date.now() - state.clickAt, entry });
+      }
+    } catch { /* 不正な入力で監査全体を止めない */ }
   });
   await ctx.addInitScript({ content: initScript({ patterns: cfg.collect.pathPatterns, dataLayerName: cfg.dataLayerName }) });
 
@@ -213,7 +240,7 @@ async function checkLogin(page: Page, cfg: AuditConfig) {
   if (login.loginUrlPattern) {
     let re: RegExp;
     try { re = new RegExp(login.loginUrlPattern); } catch { throw new PageLoadError(`「ログイン画面のURL」の正規表現が正しくありません: ${login.loginUrlPattern}`); }
-    if (re.test(page.url())) throw fail(`ログイン画面 ${page.url()} に移動しました`);
+    if (re.test(page.url().slice(0, 2048))) throw fail(`ログイン画面 ${page.url()} に移動しました`);
   }
   if (login.checkSelector) {
     const ok = await page.locator(login.checkSelector).first().waitFor({ state: 'visible', timeout: 5_000 }).then(() => true, () => false);
@@ -318,7 +345,9 @@ export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target
   // 測定ID・連番(_s)・内容が同じものは1件にまとめる
   const byKey = new Map<string, ObservedEvent>();
   for (const h of [...s.state.hits.values()].sort((a, b) => a.t - b.t)) {
-    for (const { hitSeq, ...ev } of parseCollect(h.url, h.body)) {
+    let parsed: ReturnType<typeof parseCollect> = [];
+    try { parsed = parseCollect(h.url, h.body); } catch { /* 1件の不正な送信で全体を落とさない */ }
+    for (const { hitSeq, ...ev } of parsed) {
       const key = hitSeq ? `${ev.measurementId}|${hitSeq}|${ev.name}|${JSON.stringify(ev.params)}` : null;
       const dup = key ? byKey.get(key) : undefined;
       if (dup) { dup.sources = [...new Set([...dup.sources, ...h.sources])].sort(); continue; }

@@ -9,6 +9,8 @@ import assert from 'node:assert/strict';
 import YAML from 'yaml';
 import { runAuditWith } from '../src/audit.js';
 import { resolveConfig, type Whitelist } from '../src/config.js';
+import { checkEvent } from '../src/judge.js';
+import { parseCollect } from '../src/collect.js';
 import { csvToRows, rowsToCsv, rowsToWhitelist, whitelistToRows } from '../src/whitelist-rows.js';
 import { contextOptionsFor, DEVICES } from '../src/devices.js';
 import { chromium } from 'playwright';
@@ -57,7 +59,31 @@ function servePosts(port: number): Promise<Server> {
   return new Promise((r) => s.listen(port, '127.0.0.1', () => r(s)));
 }
 
+/** binding に不正・巨大な値を送ってくるページ（メインフレームとサブフレームの両方から） */
+function serveHostile(port: number): Promise<Server> {
+  const s = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(`<!doctype html><title>t</title>
+<button id="g" onclick="go()">go</button>
+<script>
+function go() {
+  const r = window.__gaAuditReport;
+  r({ kind: 'hit', url: 'https://x.example/g/collect?en=fake_main', body: {} });
+  r({ kind: 'hit', url: 5, body: null });
+  r({ kind: 'dl', entry: (() => { const a = {}; a.self = a; return a; })() });
+  r(null); r('x');
+  const big = 'x'.repeat(100000);
+  for (let i = 0; i < 600; i++) r({ kind: 'dl', entry: { big } });
+  const f = document.createElement('iframe');
+  f.srcdoc = '<script>window.__gaAuditReport({kind:"hit",url:"https://x.example/g/collect?en=fake_from_iframe",body:""});window.__gaAuditReport({kind:"dl",entry:{event:"fake_dl"}})<\\/script>';
+  document.body.append(f);
+}
+</script>`);
+  });
+  return new Promise((r) => s.listen(port, '127.0.0.1', () => r(s)));
+}
+
 const plain = await serve(4791);
+const hostile = await serveHostile(4794);
 const unsafe = await servePosts(4793);
 const authed = await serve(4792, { user: 'demo', pass: 's3cret' });
 try {
@@ -160,17 +186,71 @@ try {
     assert.equal(r.results.length, 3);
     assert.ok(posts.includes('/api/update') && posts.includes('/api/delete-account'));
   });
+  await test('M4/M5: 不正・巨大な binding 入力でも監査は落ちず、サブフレームの報告は無視し、件数・大きさを抑える', async () => {
+    const r = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4794/', ...quick }), whitelist: null, outputDir: path.join(out, 'hostile') }, { log: () => {} });
+    const runs = r.results.flatMap((x) => x.runs);
+    assert.ok(runs.length > 0);
+    assert.ok(runs.every((x) => !x.error), runs.map((x) => x.error).join());
+    assert.ok(!runs.some((x) => x.events.some((e) => e.name === 'fake_from_iframe')), 'iframe からの hit は無視');
+    assert.ok(!runs.some((x) => x.dataLayer.some((d) => d.entry?.event === 'fake_dl')), 'iframe からの dl は無視');
+    for (const x of runs) {
+      assert.ok(x.dataLayer.length <= 500);
+      assert.ok(x.dataLayer.every((d) => JSON.stringify(d.entry).length < 16 * 1024));
+      assert.ok(x.dataLayer.some((d) => d.entry?.__truncated === true));
+    }
+  });
+  await test('M4: parseCollect は不正な入力で例外を投げない', async () => {
+    assert.deepEqual(parseCollect('https://x.example/g/collect?en=a', {} as any).map((e) => e.name), ['a']);
+    assert.deepEqual(parseCollect(5 as any, null), []);
+    assert.deepEqual(parseCollect('not a url', 'en=a'), []);
+  });
+  await test('M2/L3: __proto__ 等は拒否し、Object.prototype を汚染しない・判定でも未登録扱い', async () => {
+    for (const name of ['__proto__', 'constructor', 'prototype']) {
+      assert.throws(() => rowsToWhitelist([{ event: name, param: 'p', kind: 'required', values: '/x/' }]), /使えない名前/);
+      assert.throws(() => rowsToWhitelist([{ event: 'e', param: name, kind: 'required', values: '' }]), /使えない名前/);
+      assert.throws(() => csvToRows(`event,param,kind,values\r\n${name},p,required,/x/\r\n`), /CSV 2 行目.*使えない名前/);
+    }
+    assert.equal(({} as any).p, undefined);
+    // 他の名前（toString 等）でも prototype を持たない入れ物に入るので共有オブジェクトを書き換えない
+    const w = rowsToWhitelist([{ event: 'toString', param: 'q', kind: 'required', values: 'a|b' }]);
+    assert.deepEqual(w.events.toString.required, ['q']);
+    assert.equal((Function.prototype.toString as any).required, undefined);
+    assert.equal((Object.prototype.toString as any).required, undefined);
+    // JSON で保存・読み込みした（普通のオブジェクトの）ホワイトリストでも constructor 等は未登録
+    const plainWl = JSON.parse(JSON.stringify(rowsToWhitelist([{ event: 'click', param: 'a', kind: 'required', values: '' }]))) as Whitelist;
+    for (const name of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+      const { check, issues } = checkEvent({ name, params: {}, userProps: {}, t: 0, sources: ['network'], onOrigin: true, ignored: false }, plainWl);
+      assert.equal(check.known, false, name);
+      assert.ok(issues.some((i) => i.code === 'unknown_event'), name);
+    }
+  });
+  await test('M6: 正規表現の値が長すぎるときは実行せずNG（ReDoS対策）', async () => {
+    const wl2 = rowsToWhitelist([{ event: 'e', param: 'p', kind: 'required', values: '/^(a+)+$/' }]);
+    const t0 = Date.now();
+    const { issues } = checkEvent({ name: 'e', params: { p: 'a'.repeat(200) + '!' }, userProps: {}, t: 0, sources: ['network'], onOrigin: true, ignored: false }, wl2);
+    assert.ok(Date.now() - t0 < 500, '正規表現を実行していない');
+    assert.ok(issues.some((i) => i.code === 'invalid_value' && /長すぎ/.test(i.message)));
+    const ok = checkEvent({ name: 'e', params: { p: 'aaa' }, userProps: {}, t: 0, sources: ['network'], onOrigin: true, ignored: false }, wl2);
+    assert.equal(ok.issues.length, 0);
+  });
+  await test('L2: CSV 書き出しは数式で始まるセルに先頭にアポストロフィを付け、読み込みで元に戻る', async () => {
+    const rows = [{ event: '=HYPERLINK("http://evil.example/","x")', param: '+cmd', kind: 'required' as const, values: '@SUM(1)' }, { event: "'quoted", param: '-a', kind: 'optional' as const, values: '' }];
+    const csv = rowsToCsv(rows);
+    assert.ok(csv.includes('"\'=HYPERLINK(') && csv.includes(",'+cmd,") && csv.includes(",'@SUM(1)"), csv);
+    assert.deepEqual(csvToRows(csv), rows);
+  });
   await test('CSV: 書き出し→読み込みでホワイトリストが一致（日本語の区分・BOMも可）', async () => {
     const rows = whitelistToRows(wl);
     assert.deepEqual(rowsToWhitelist(csvToRows(rowsToCsv(rows))).events, rowsToWhitelist(rows).events);
     const jp = csvToRows('﻿イベント名,パラメータ,区分,許可値\r\nclick_cta,cta_name,必須,"a|b"\r\nclick_cta,section,任意,\r\n*,page_type,共通,\r\n');
     const w = rowsToWhitelist(jp);
-    assert.deepEqual(w.events.click_cta, { required: ['cta_name'], optional: ['section'], values: { cta_name: ['a', 'b'] } });
+    assert.deepEqual(JSON.parse(JSON.stringify(w.events.click_cta)), { required: ['cta_name'], optional: ['section'], values: { cta_name: ['a', 'b'] } });
     assert.deepEqual(w.globalParams, ['page_type']);
   });
 } finally {
   plain.close();
   unsafe.close();
+  hostile.close();
   authed.close();
   await rm(out, { recursive: true, force: true });
 }

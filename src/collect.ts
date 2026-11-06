@@ -16,13 +16,16 @@ export interface ParsedEvent {
  * URLのクエリが共通部分、本文の各行がイベント固有部分なので、行ごとに重ねて読む。
  */
 export function parseCollect(url: string, body: string | null | undefined): ParsedEvent[] {
+  // ページ内フックから来た値は信用できない。文字列以外は空として扱い、例外は投げない
+  if (typeof url !== 'string') return [];
+  if (typeof body !== 'string') body = '';
   let u: URL;
   try {
     u = new URL(url);
   } catch {
     return [];
   }
-  const lines = (body ?? '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const lines = body.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   const chunks = lines.length ? lines : [''];
   const out: ParsedEvent[] = [];
   for (const line of chunks) {
