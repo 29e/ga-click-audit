@@ -43,7 +43,22 @@ async function test(name: string, fn: () => Promise<void>) {
   try { await fn(); console.log(`✓ ${name}`); } catch (e: any) { failed++; console.log(`✗ ${name}\n  ${e.message}`); }
 }
 
+/** 副作用のあるボタン（fetch の POST）を持つページ。届いた POST の数を数える */
+const posts: string[] = [];
+function servePosts(port: number): Promise<Server> {
+  const s = createServer((req, res) => {
+    const p = new URL(req.url ?? '/', 'http://x').pathname;
+    if (req.method === 'POST') { posts.push(p); res.writeHead(200).end('ok'); return; }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(`<!doctype html><title>t</title>
+<button id="u" onclick="fetch('/api/update',{method:'POST'})">更新する</button>
+<button id="d" onclick="fetch('/api/delete-account',{method:'POST'})">退会する</button>
+<button id="c" onclick="fetch('/api/x',{method:'DELETE'})">Delete item</button>`);
+  });
+  return new Promise((r) => s.listen(port, '127.0.0.1', () => r(s)));
+}
+
 const plain = await serve(4791);
+const unsafe = await servePosts(4793);
 const authed = await serve(4792, { user: 'demo', pass: 's3cret' });
 try {
   await test('デモサイトの判定（NG4 / 要確認2 / OK3）', async () => {
@@ -132,6 +147,19 @@ try {
     assert.equal(r.results.filter((x) => x.target.offscreen).length, 2);
     assert.ok(!r.results[0].target.offscreen);
   });
+  await test('H1: 記録中の POST は既定で遮断し、退会・削除らしいボタンは押さない', async () => {
+    posts.length = 0;
+    const r = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4793/', ...quick }), whitelist: null, outputDir: path.join(out, 'unsafe-default') }, { log: () => {} });
+    assert.deepEqual(r.results.map((x) => x.target.text), ['更新する']);
+    assert.equal(posts.length, 0, `届いたPOST: ${posts}`);
+    assert.ok(r.results[0].runs.some((x) => (x.blockedCount ?? 0) > 0), '遮断した記録がある');
+  });
+  await test('H1: allowUnsafeRequests と excludeDangerous=false で従来どおり通る', async () => {
+    posts.length = 0;
+    const r = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4793/', ...quick, normalRuns: 1, excludeDangerous: false, network: { allowUnsafeRequests: true } }), whitelist: null, outputDir: path.join(out, 'unsafe-on') }, { log: () => {} });
+    assert.equal(r.results.length, 3);
+    assert.ok(posts.includes('/api/update') && posts.includes('/api/delete-account'));
+  });
   await test('CSV: 書き出し→読み込みでホワイトリストが一致（日本語の区分・BOMも可）', async () => {
     const rows = whitelistToRows(wl);
     assert.deepEqual(rowsToWhitelist(csvToRows(rowsToCsv(rows))).events, rowsToWhitelist(rows).events);
@@ -142,6 +170,7 @@ try {
   });
 } finally {
   plain.close();
+  unsafe.close();
   authed.close();
   await rm(out, { recursive: true, force: true });
 }

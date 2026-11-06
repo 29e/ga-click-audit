@@ -41,6 +41,8 @@ export interface Navigation { url: string; popup: boolean }
 
 export interface RawHitRecord { url: string; body: string | null; t: number; sources: HitSource[] }
 
+export interface BlockedRequest { method: string; url: string }
+
 export interface RunResult {
   mode: Mode;
   /** 捕まえた送信そのもの（デバッグ用） */
@@ -49,6 +51,10 @@ export interface RunResult {
   navigations: Navigation[];
   events: ObservedEvent[];
   dataLayer: DataLayerEntry[];
+  /** 記録中に遮断した GET/HEAD 以外のリクエスト（network.allowUnsafeRequests が false のとき） */
+  blockedRequests?: BlockedRequest[];
+  /** 遮断した総数（blockedRequests は先頭だけ保存する） */
+  blockedCount?: number;
 }
 
 interface RawHit {
@@ -74,6 +80,8 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
     hits: new Map<string, RawHit>(),
     dataLayer: [] as DataLayerEntry[],
     navigations: [] as Navigation[],
+    blocked: [] as BlockedRequest[],
+    blockedCount: 0,
     held: [] as Route[],
     /** クリックしたドキュメントのID（初期スクリプトが振る）。SPAはURLが変わっても同じドキュメント */
     originDocId: null as string | null,
@@ -138,6 +146,15 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
       }
     }
     if (!isAllowedHost(req.url())) { await route.abort('blockedbyclient'); return; }
+    // 記録中は GA4 送信以外の GET/HEAD 以外のリクエストを遮断する。
+    // ログイン状態のまま fetch/XHR の POST 等で退会・削除・購入が実行されるのを防ぐ（遷移の差し替えでは防げない）
+    const method = req.method().toUpperCase();
+    if (state.recording && !cfg.network.allowUnsafeRequests && method !== 'GET' && method !== 'HEAD' && !isCollect(req.url())) {
+      state.blockedCount++;
+      if (state.blocked.length < 50) state.blocked.push({ method, url: req.url().slice(0, 2048) });
+      await route.fulfill({ status: 204, body: '' });
+      return;
+    }
     await route.fallback();
   });
   // GA4送信: 記録してから止める（blockSend）か通す
@@ -231,7 +248,7 @@ export async function snapshot(browser: Browser, cfg: AuditConfig): Promise<Snap
   const s = await openSession(browser, cfg, 'hold');
   try {
     await gotoAndSettle(s.page, cfg);
-    const raw: Omit<Target, 'index'>[] = await s.page.evaluate(`(${ENUMERATE_JS})(${JSON.stringify({ ...cfg.targets, excludeLogout: cfg.excludeLogout })})`);
+    const raw: Omit<Target, 'index'>[] = await s.page.evaluate(`(${ENUMERATE_JS})(${JSON.stringify({ ...cfg.targets, excludeLogout: cfg.excludeLogout, excludeDangerous: cfg.excludeDangerous })})`);
     const targets: Target[] = raw.map((t, i) => ({ ...t, index: i + 1 }));
     const pageSize: { width: number; height: number } = await s.page.evaluate(`(${PAGE_SIZE_JS})()`);
 
@@ -317,7 +334,8 @@ export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target
     }
   }
   const rawHits = [...s.state.hits.values()].map((h) => ({ url: h.url, body: h.body, t: h.t, sources: [...h.sources].sort() }));
-  return { mode, error, rawHits, navigations: s.state.navigations, events, dataLayer: s.state.dataLayer };
+  return { mode, error, rawHits, navigations: s.state.navigations, events, dataLayer: s.state.dataLayer,
+    ...(s.state.blockedCount ? { blockedRequests: s.state.blocked, blockedCount: s.state.blockedCount } : {}) };
 }
 
 /** 簡易ワーカープール */

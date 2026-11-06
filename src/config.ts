@@ -26,6 +26,11 @@ export interface AuditConfig {
   network: {
     /** 指定するとこれ以外のホストへの通信を遮断する（広告を読み込まない等）。サブドメインも含む。GA4送信は常に捕捉する */
     allowHosts?: string[];
+    /**
+     * true: 記録中（クリック後）に GET/HEAD 以外のリクエスト（fetch/XHR の POST 等）を通す。
+     * 既定は false で、GA4送信以外の POST/PUT/DELETE 等は遮断する（ログイン状態のまま退会・削除・購入などが実行されるのを防ぐ）
+     */
+    allowUnsafeRequests?: boolean;
   };
   /** true: 通常モードでのクリック後の遷移を空ページに差し替える（実際の遷移先・広告主サイトへ行かない） */
   stubNavigation: boolean;
@@ -56,6 +61,8 @@ export interface AuditConfig {
   login?: LoginConfig;
   /** true: ログアウト・サインアウトらしい要素はクリックしない（セッションを壊さない） */
   excludeLogout: boolean;
+  /** true（既定）: 退会・解約・削除・購入・注文確定などらしい要素はクリックしない（本番データを壊さない） */
+  excludeDangerous: boolean;
   /** 実行時だけ渡すログイン状態（Cookie・localStorage）。設定ファイルには保存しない */
   storageState?: StorageState;
   /**
@@ -120,6 +127,7 @@ const DEFAULTS: Omit<AuditConfig, 'url' | 'whitelist'> = {
   browser: 'auto',
   device: 'pc',
   excludeLogout: true,
+  excludeDangerous: true,
 };
 
 export interface LoadedConfig {

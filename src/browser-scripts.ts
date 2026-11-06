@@ -122,11 +122,16 @@ export const ENUMERATE_JS = `(args) => {
   const LOGOUT = /log[-_ ]?out|sign[-_ ]?out|ログアウト|サインアウト/i;
   const isLogout = (el) => [el.innerText, el.getAttribute('href'), el.getAttribute('aria-label'), el.id, typeof el.className === 'string' ? el.className : '', el.value]
     .some((v) => v && LOGOUT.test(v));
+  // 退会・削除・購入などの副作用が大きそうな操作もクリックしない（本番データを壊さない）
+  const DANGER = /退会|解約|削除|購入|注文|確定|申し?込|delete|remove|purchase|checkout|unsubscribe|cancel[-_ ]?(account|order|subscription|membership)/i;
+  const isDanger = (el) => [el.innerText, el.getAttribute('href'), el.getAttribute('aria-label'), el.id, typeof el.className === 'string' ? el.className : '', el.value]
+    .some((v) => v && DANGER.test(v));
   const out = [];
   for (const el of document.querySelectorAll(args.selector)) {
     if (out.length >= args.max) break;
     if (!isVisible(el)) continue;
     if (args.excludeLogout && isLogout(el)) continue;
+    if (args.excludeDangerous && isDanger(el)) continue;
     if (ex && el.closest(ex)) continue;
     const r = el.getBoundingClientRect();
     out.push({
