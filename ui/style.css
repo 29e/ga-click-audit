@@ -339,3 +339,7 @@ th.num { text-align: right; }
   .stat .value { font-size: 22px; }
   .stat .delta { font-size: 11px; }
 }
+
+.menu-pop a.menu-item { display: flex; gap: 8px; align-items: flex-start; padding: 7px 10px; border-radius: 6px; color: var(--fg); text-decoration: none; font-size: 13px; }
+.menu-pop a.menu-item:hover { background: var(--sunken); }
+.menu-pop a.menu-item .icon { margin-top: 2px; }

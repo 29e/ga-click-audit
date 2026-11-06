@@ -3,7 +3,7 @@
  * 自分のPC（127.0.0.1）からしか接続できない。
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import YAML from 'yaml';
@@ -16,6 +16,7 @@ import { filterStorageState } from './session-filter.js';
 import { regexTest } from './safe-regex.js';
 import { isDevice, type DeviceChoice } from './devices.js';
 import { diffRuns, type RunResultsFile } from './diff.js';
+import { buildXlsx, xlsxFileName, type XlsxInput } from './export-xlsx.js';
 import {
   ROOT, DATA_DIR, deleteProject, getProject, getRunMeta, listProjects, listRuns, newId, readRunFile, runDir,
   saveProject, saveRunMeta, type Project, type ProjectConfig, type RunMeta,
@@ -254,6 +255,26 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
 
   if (p === '/' || p === '/index.html') return sendFile(res, UI_DIR, 'index.html');
   if (p.startsWith('/ui/')) return sendFile(res, UI_DIR, p.slice(4));
+  if ((mm = p.match(/^\/runs\/([a-f0-9]+)\/export\.xlsx$/))) {
+    const meta = await getRunMeta(mm[1]);
+    if (!meta || meta.status !== 'done') throw new HttpError(404, '完了した実行ではありません');
+    const file = JSON.parse(await readRunFile(meta.id, 'results.json')) as XlsxInput;
+    let crops: Map<number, Buffer> | undefined;
+    if (url.searchParams.get('images') === '1') {
+      // 画像は実行時に crops/<番号>.jpg として残している（古い実行には無いので画像なしになる）
+      const dir = path.join(runDir(meta.id), 'crops');
+      crops = new Map();
+      for (const f of await readdir(dir).catch(() => [] as string[])) {
+        const m = f.match(/^(\d+)\.jpg$/);
+        if (m) crops.set(Number(m[1]), await readFile(path.join(dir, f)));
+      }
+    }
+    const input: XlsxInput = { ...file, name: meta.projectName, device: file.device ?? meta.device, observeOnly: file.observeOnly ?? !meta.usedWhitelist };
+    const name = xlsxFileName(input);
+    return send(res, 200, await buildXlsx(input, { crops }), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', {
+      'content-disposition': `attachment; filename="ga-click-audit.xlsx"; filename*=UTF-8''${encodeURIComponent(name)}`,
+    });
+  }
   if ((mm = p.match(/^\/runs\/([a-f0-9]+)\/report$/))) {
     const meta = await getRunMeta(mm[1]);
     let html: string;

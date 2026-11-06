@@ -1,6 +1,6 @@
 // 実行結果のページ: レポート（埋め込み）・前回との比較・ログ
 import { h, icon, api, summaryChips, runStatusChip, fmtDate, fmtDur, DEVICE, DEVICE_ICON, devOf, tag } from '../lib.js';
-import { crumbs } from './common.js';
+import { crumbs, excelMenu } from './common.js';
 
 export async function runPage(root, runId, tab) {
   const meta = await api('GET', `/api/runs/${runId}`);
@@ -20,6 +20,7 @@ export async function runPage(root, runId, tab) {
       h('div', { class: 'head-actions' },
         h('a', { class: 'btn', href: back }, icon('chevron', 'flip'), '設定に戻る'),
         h('a', { class: 'btn', href: '#/' }, icon('home'), 'ホーム'),
+        meta.status === 'done' ? excelMenu(runId) : null,
         meta.status === 'done' ? h('a', { class: 'btn', href: `/runs/${runId}/report`, target: '_blank', rel: 'noopener' }, icon('external'), '新しいタブで開く') : null)),
     h('nav', { class: 'tabs' }, tabs.map(([k, l, ic]) => h('a', { href: `#/run/${runId}/${k}`, class: tab === k ? 'on' : '' }, icon(ic), l))));
   const body = h('div');

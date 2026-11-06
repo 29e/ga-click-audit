@@ -16,6 +16,8 @@ import { regexTest, RegexTimeoutError } from '../src/safe-regex.js';
 import { csvToRows, rowsToCsv, rowsToWhitelist, whitelistToRows } from '../src/whitelist-rows.js';
 import { contextOptionsFor, DEVICES } from '../src/devices.js';
 import { chromium } from 'playwright';
+import ExcelJS from 'exceljs';
+import { buildXlsx, jpegSize, xlsxFileName } from '../src/export-xlsx.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const site = path.join(root, 'demo', 'site');
@@ -108,6 +110,35 @@ try {
     assert.equal(byText['旧ボタン'], 'unknown_event');
     assert.equal(byText['もっと見る'], 'duplicate');
     assert.equal(byText['閉じる'], 'no_hit_gtm_click');
+  });
+  await test('Excel: 4シートで、要素・判定・パラメータ・問題が入る（画像つきも作れる）', async () => {
+    const dir = path.join(out, 'demo');
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.readFile(path.join(dir, 'results.xlsx'));
+    assert.deepEqual(wb.worksheets.map((w) => w.name), ['概要', '要素一覧', 'パラメータ明細', '問題一覧']);
+    const el = wb.getWorksheet('要素一覧')!;
+    assert.equal(el.rowCount, 1 + 9);
+    const head = (el.getRow(1).values as string[]).filter(Boolean);
+    const col = (name: string) => head.indexOf(name) + 1;
+    const statuses = Array.from({ length: 9 }, (_, i) => String(el.getRow(i + 2).getCell(col('判定')).value));
+    assert.deepEqual([statuses.filter((x) => x === 'NG').length, statuses.filter((x) => x === '要確認').length, statuses.filter((x) => x === 'OK').length], [4, 2, 3]);
+    const share = Array.from({ length: 9 }, (_, i) => el.getRow(i + 2)).find((r) => r.getCell(col('要素の文字')).value === 'シェア')!;
+    assert.match(String(share.getCell(col('問題点')).value), /content_type/);
+    const pm = wb.getWorksheet('パラメータ明細')!;
+    const rows = Array.from({ length: pm.rowCount - 1 }, (_, i) => (pm.getRow(i + 2).values as unknown[]).map(String));
+    assert.ok(rows.some((r) => r.includes('click_cta') && r.includes('cta_name') && r.includes('download')));
+    assert.ok(rows.some((r) => r.includes('debug_flag') && r.includes('登録外') && r.includes('NG')));
+    const is = wb.getWorksheet('問題一覧')!;
+    assert.ok(is.rowCount - 1 >= 6);
+    // 画像つき
+    const file = JSON.parse(await readFile(path.join(dir, 'results.json'), 'utf8'));
+    const crops = new Map<number, Buffer>();
+    for (const r of file.results) crops.set(r.target.index, await readFile(path.join(dir, 'crops', `${r.target.index}.jpg`)));
+    assert.ok(jpegSize(crops.get(1)!)?.width);
+    const withImg = new ExcelJS.Workbook();
+    await withImg.xlsx.load(await buildXlsx(file, { crops }) as any);
+    assert.equal(withImg.getWorksheet('要素一覧')!.getImages().length, 9);
+    assert.equal(xlsxFileName({ name: 'a/b:c', startedAt: '2026-11-06T01:02:00Z', device: 'iphone' }).replace(/_\d{8}_\d{4}_/, '_X_'), 'a_b_c_X_iPhone.xlsx');
   });
   await test('Basic認証: 正しい認証情報で通る', async () => {
     const r = await runAuditWith({

@@ -1,5 +1,5 @@
 // ページ間で使う部品
-import { h, icon, api, toast, tag, DEVICE, DEVICE_ICON, refreshProjects, state } from '../lib.js';
+import { h, icon, api, toast, tag, DEVICE, DEVICE_ICON, refreshProjects, state, onLeave } from '../lib.js';
 
 export async function startRun(projectId, opts = {}) {
   try {
@@ -45,4 +45,22 @@ export function runButton(p, { size = 'lg', disabled = false, onStarted } = {}) 
   });
   sel.addEventListener('click', (e) => e.stopPropagation());
   return h('div', { class: 'btn-group' }, btn, sel);
+}
+
+/** Excel 書き出しメニュー（画像なし／画像つき）。Google スプレッドシートにもアップロードして開ける */
+export function excelMenu(runId) {
+  const menu = h('div', { class: 'menu' });
+  const close = (e) => { if (!menu.contains(e.target)) menu.classList.remove('open'); };
+  document.addEventListener('click', close);
+  onLeave(() => document.removeEventListener('click', close));
+  const item = (href, ic, label, sub) => h('a', { href, download: '', class: 'menu-item', onclick: () => menu.classList.remove('open') },
+    icon(ic), h('span', {}, label, sub ? h('div', { class: 'small muted' }, sub) : null));
+  menu.append(
+    h('button', { class: 'btn', 'aria-haspopup': 'true', onclick: (e) => { e.preventDefault(); menu.classList.toggle('open'); } }, icon('download'), 'Excel'),
+    h('div', { class: 'menu-pop' },
+      item(`/runs/${runId}/export.xlsx`, 'download', 'Excelでダウンロード', '要素一覧・パラメータ明細・問題一覧'),
+      item(`/runs/${runId}/export.xlsx?images=1`, 'download', '画像つきでダウンロード', 'クリック箇所のキャプチャを貼り込む（ファイルが大きくなります）'),
+      h('hr'),
+      h('div', { class: 'small muted', style: 'padding:6px 10px;max-width:260px' }, 'Google スプレッドシートで使うときは、ダウンロードしたファイルを Google ドライブにアップロードして開いてください。')));
+  return menu;
 }

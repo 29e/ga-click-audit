@@ -53,6 +53,27 @@ try {
     const demo = await fetch(`${B}/demo-site/index.html`);
     assert.equal(demo.status, 200);
   });
+  await test('Excel: 実行結果を画像なし／画像つきでダウンロードできる', async () => {
+    const list = await (await fetch(`${B}/api/projects`)).json();
+    const id = list[0].id;
+    const run = await (await fetch(`${B}/api/projects/${id}/runs`, { method: 'POST', headers: json, body: JSON.stringify({ only: [2, 3] }) })).json();
+    let meta: any;
+    for (let i = 0; i < 240; i++) {
+      meta = await (await fetch(`${B}/api/runs/${run.id}`)).json();
+      if (meta.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert.equal(meta.status, 'done', meta.error);
+    const plain = await fetch(`${B}/runs/${run.id}/export.xlsx`);
+    assert.equal(plain.status, 200);
+    assert.match(plain.headers.get('content-type') ?? '', /spreadsheetml/);
+    assert.match(plain.headers.get('content-disposition') ?? '', /attachment;.*filename\*=UTF-8''/);
+    const a = Buffer.from(await plain.arrayBuffer());
+    assert.equal(a.subarray(0, 2).toString(), 'PK');
+    const img = Buffer.from(await (await fetch(`${B}/runs/${run.id}/export.xlsx?images=1`)).arrayBuffer());
+    assert.ok(img.length > a.length + 1000, `画像つき ${img.length} / なし ${a.length}`);
+    assert.equal((await fetch(`${B}/runs/000000000000/export.xlsx`)).status, 404);
+  });
   const put = (id: string, body: unknown) => fetch(`${B}/api/projects/${id}`, { method: 'PUT', headers: json, body: JSON.stringify(body) });
   const mk = async (config: unknown) => (await (await fetch(`${B}/api/projects`, { method: 'POST', headers: json, body: JSON.stringify({ name: 't', config }) })).json());
   await test('L1: 全レスポンスに X-Frame-Options と frame-ancestors が付く', async () => {

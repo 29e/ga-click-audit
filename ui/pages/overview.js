@@ -1,7 +1,7 @@
 // 「実行と結果」タブ: 実行・進み具合・最新の結果・推移・履歴
 import { h, icon, api, toast, confirmDialog, every, state, refreshProjects, summaryChips, runStatusChip, fmtDate, fmtAgo, fmtDur, fmtSec, DEVICE, DEVICE_ICON, devOf, PHASES } from '../lib.js';
 import { trendChart } from '../chart.js';
-import { runButton } from './common.js';
+import { runButton, excelMenu } from './common.js';
 
 export async function overviewTab(root, p) {
   let runs = await api('GET', `/api/projects/${p.id}/runs`);
@@ -85,6 +85,7 @@ export async function overviewTab(root, p) {
           h('div', {}, h('h2', {}, '最新の結果'), h('div', { class: 'desc' }, `${fmtDate(latest.startedAt)}（${fmtAgo(latest.startedAt)}） ・ ${DEVICE[devOf(latest)]} ・ ${latest.summary.targets}要素 ・ ${latest.usedWhitelist ? 'ホワイトリスト照合' : '観測のみ'}`)),
           h('div', { class: 'row' }, seg,
             prev ? h('a', { class: 'btn', href: `#/run/${latest.id}/diff` }, icon('diff'), '前回と比較') : null,
+            excelMenu(latest.id),
             h('a', { class: 'btn primary', href: `#/run/${latest.id}` }, icon('doc'), '結果を見る'))),
         h('div', { class: 'card-body' },
           h('div', { class: 'grid-3' }, tile('ng', 'NG', 'x', 'down'), tile('warn', '要確認', 'alert', 'down'), tile('ok', 'OK', 'check', 'up')))) : null,
@@ -104,6 +105,7 @@ export async function overviewTab(root, p) {
               h('td', { class: 'num' }, r.summary ? r.summary.targets : ''),
               h('td', { class: 'num nowrap' }, fmtDur(r.startedAt, r.finishedAt)),
               h('td', { class: 'actions' },
+                r.status === 'done' ? h('a', { class: 'btn ghost sm', href: `/runs/${r.id}/export.xlsx`, download: '', title: 'Excelでダウンロード（画像なし）', 'aria-label': 'Excelでダウンロード' }, icon('download')) : null,
                 r.status === 'done' ? h('a', { class: 'btn ghost sm', href: `/runs/${r.id}/report`, target: '_blank', rel: 'noopener', title: 'レポートを新しいタブで開く' }, icon('external')) : null,
                 r.status !== 'running' ? h('button', { class: 'btn ghost sm danger', title: '削除', 'aria-label': '削除', onclick: async () => {
                   if (!(await confirmDialog({ title: 'この実行結果を削除しますか？', body: `${fmtDate(r.startedAt)}（${DEVICE[devOf(r)]}）のレポートとログを削除します。`, ok: '削除', danger: true }))) return;

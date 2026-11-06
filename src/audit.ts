@@ -4,6 +4,7 @@ import YAML from 'yaml';
 import { launchBrowser } from './browser.js';
 import { loadConfig, type AuditConfig, type Whitelist } from './config.js';
 import { draftWhitelist, judge, type TargetResult } from './judge.js';
+import { buildXlsx } from './export-xlsx.js';
 import { renderReport } from './report.js';
 import { pool, runOnce, snapshot, type Mode } from './runner.js';
 
@@ -83,12 +84,26 @@ export async function runAuditWith(
       ok: results.filter((r) => r.status === 'ok').length,
       targets: results.length,
     };
-    await writeFile(path.join(outputDir, 'results.json'), JSON.stringify({
+    const durationMs = Date.now() - startedAt.getTime();
+    const resultsFile = {
       url: config.url,
       startedAt: startedAt.toISOString(),
+      durationMs,
+      device: config.device,
+      observeOnly: !whitelist,
       summary,
       results,
-    }, null, 2));
+    };
+    await writeFile(path.join(outputDir, 'results.json'), JSON.stringify(resultsFile, null, 2));
+    // 切り抜き画像を残す（Excel に画像つきで書き出すときに使う）
+    const cropDir = path.join(outputDir, 'crops');
+    await mkdir(cropDir, { recursive: true });
+    for (const t of targets) {
+      const c = snap.crops.get(t.index);
+      if (c) await writeFile(path.join(cropDir, `${t.index}.jpg`), c);
+    }
+    // Excel（画像なし）も毎回出しておく。画像つきは管理画面から
+    await writeFile(path.join(outputDir, 'results.xlsx'), await buildXlsx(resultsFile));
     const draft = draftWhitelist(results);
     await writeFile(path.join(outputDir, 'whitelist.draft.yml'),
       '# 観測したイベントから自動生成した下書き。毎回付いていたパラメータ=required / 一部だけ=optional\n' + YAML.stringify(draft));
