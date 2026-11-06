@@ -9,7 +9,7 @@
 必要なもの: [Node.js](https://nodejs.org/ja) 20 以上（LTS版を推奨）と Git。Windows でも Mac でも手順は同じです。
 
 ```bash
-git clone <このリポジトリのURL>
+git clone https://github.com/29e/ga-click-audit.git
 cd ga-click-audit
 npm install
 npm start
