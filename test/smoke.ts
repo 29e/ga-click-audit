@@ -63,6 +63,12 @@ function servePosts(port: number): Promise<Server> {
 /** binding に不正・巨大な値を送ってくるページ（メインフレームとサブフレームの両方から） */
 function serveHostile(port: number): Promise<Server> {
   const s = createServer((req, res) => {
+    // 読み込まれた iframe（広告枠の代わり）が自分で本物の GA4 送信をする
+    if (req.url?.startsWith('/frame')) {
+      return res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(`<!doctype html><script>
+fetch('/g/collect?v=2&tid=G-AD&_s=1&en=real_from_iframe', { method: 'POST', body: '' });
+</script>`);
+    }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(`<!doctype html><title>t</title>
 <button id="g" onclick="go()">go</button>
 <script>
@@ -77,6 +83,9 @@ function go() {
   const f = document.createElement('iframe');
   f.srcdoc = '<script>window.__gaAuditReport({kind:"hit",url:"https://x.example/g/collect?en=fake_from_iframe",body:""});window.__gaAuditReport({kind:"dl",entry:{event:"fake_dl"}})<\\/script>';
   document.body.append(f);
+  const f2 = document.createElement('iframe');
+  f2.src = '/frame';
+  document.body.append(f2);
 }
 </script>`);
   });
@@ -187,12 +196,16 @@ try {
     assert.equal(r.results.length, 3);
     assert.ok(posts.includes('/api/update') && posts.includes('/api/delete-account'));
   });
-  await test('M4/M5: 不正・巨大な binding 入力でも監査は落ちず、サブフレームの報告は無視し、件数・大きさを抑える', async () => {
+  await test('M4/M5: 不正・巨大な binding 入力でも監査は落ちず、サブフレームの送信は判定に使わず、件数・大きさを抑える', async () => {
     const r = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4794/', ...quick }), whitelist: null, outputDir: path.join(out, 'hostile') }, { log: () => {} });
     const runs = r.results.flatMap((x) => x.runs);
     assert.ok(runs.length > 0);
     assert.ok(runs.every((x) => !x.error), runs.map((x) => x.error).join());
-    assert.ok(!runs.some((x) => x.events.some((e) => e.name === 'fake_from_iframe')), 'iframe からの hit は無視');
+    // iframe からの送信（フック経由の偽物も、通信として見えた本物も）はクリック元のイベントとして判定しない
+    const fromFrames = runs.flatMap((x) => x.events).filter((e) => e.name === 'fake_from_iframe' || e.name === 'real_from_iframe');
+    assert.ok(runs.some((x) => x.events.some((e) => e.name === 'real_from_iframe')), 'iframe の本物の送信は記録される');
+    assert.ok(fromFrames.every((e) => !e.onOrigin), JSON.stringify(fromFrames.map((e) => [e.name, e.onOrigin, e.sources])));
+    assert.ok(r.results.every((x) => x.checks.every((c) => !['fake_from_iframe', 'real_from_iframe'].includes(c.event.name))), 'iframe の送信は判定に使わない');
     assert.ok(!runs.some((x) => x.dataLayer.some((d) => d.entry?.event === 'fake_dl')), 'iframe からの dl は無視');
     for (const x of runs) {
       assert.ok(x.dataLayer.length <= 500);

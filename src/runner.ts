@@ -117,20 +117,22 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
   };
 
   // binding は全フレーム（クロスオリジンの広告iframeも）に公開されるので、受け取る値は型・大きさ・件数を検査する。
-  // サブフレームからの報告は無視する。クリックで開いた別タブ（popup）のメインフレームからの 'hit' は
-  // 従来どおり受ける（docId がクリック元と違うので「遷移先ページ由来」として扱われ、判定には使われない）。
+  // 'hit' はサブフレームや別タブ（popup）からも受けるが、クリック元と同じと認めるのはメインフレームで docId が一致したときだけ
+  // （それ以外は「遷移先・別フレーム由来」として扱われ、判定には使われない）。
   // 'dl'（dataLayer）は判定の材料になるので、クリック元のメインタブのメインフレームからだけ受ける。
   await ctx.exposeBinding('__gaAuditReport', (src, p: any) => {
     try {
       if (!state.recording || !p || typeof p !== 'object') return;
       let isMain = false;
       try { isMain = src.frame === src.page.mainFrame(); } catch { /* ページが閉じた */ }
-      if (!isMain) return;
       if (p.kind === 'hit') {
         if (typeof p.url !== 'string' || !p.url) return;
         if (p.body != null && typeof p.body !== 'string') return;
-        addHit(p.url, p.body ?? null, 'page-hook', typeof p.docId === 'string' && p.docId === state.originDocId);
+        // サブフレーム（広告iframe等）の送信も記録はするが、必ず「クリック元以外」として扱う。
+        // 捨てると、その送信が通信としてだけ見えたときにメインタブ由来と推定され、クリックのイベントとして判定されてしまう
+        addHit(p.url, p.body ?? null, 'page-hook', isMain && typeof p.docId === 'string' && p.docId === state.originDocId);
       } else if (p.kind === 'dl') {
+        if (!isMain) return;
         if (src.page !== state.mainPage || state.dataLayer.length >= MAX_DL_ENTRIES) return;
         let json: string | undefined;
         try { json = JSON.stringify(p.entry); } catch { /* 循環参照等 */ }
