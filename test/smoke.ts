@@ -126,6 +126,12 @@ try {
     const r = await runAuditWith({ config: cfg, whitelist: null, outputDir: path.join(out, 'member-lo') }, { log: () => {}, only: [1] });
     assert.equal(r.results[0].target.text, 'ログアウト');
   });
+  await test('スマホ幅で画面の外にある要素（横スライド）があっても止まらない', async () => {
+    const r = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4791/carousel.html', ...quick, device: 'iphone' }), whitelist: null, outputDir: path.join(out, 'carousel') }, { log: () => {} });
+    assert.equal(r.results.length, 3);
+    assert.equal(r.results.filter((x) => x.target.offscreen).length, 2);
+    assert.ok(!r.results[0].target.offscreen);
+  });
   await test('CSV: 書き出し→読み込みでホワイトリストが一致（日本語の区分・BOMも可）', async () => {
     const rows = whitelistToRows(wl);
     assert.deepEqual(rowsToWhitelist(csvToRows(rowsToCsv(rows))).events, rowsToWhitelist(rows).events);

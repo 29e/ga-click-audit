@@ -14,6 +14,8 @@ export interface Target {
   href?: string;
   linkTarget?: string;
   box: Box;
+  /** ページの表示範囲の外にある（横スライドの先・開閉メニューの中など）。切り抜き画像は撮らない */
+  offscreen?: boolean;
 }
 
 export type Mode = 'normal' | 'hold';
@@ -241,6 +243,8 @@ export async function snapshot(browser: Browser, cfg: AuditConfig): Promise<Snap
     const pad = 160;
     for (const t of targets) {
       await s.page.evaluate(`(${OVERLAY_JS})(${JSON.stringify({ marks: [mark(t)] })})`);
+      // 要素がページの表示範囲の外にあると切り抜けない（スマホ幅の横スライド等）。そのときは画像なしで続ける
+      const inside = t.box.x < pageSize.width && t.box.y < pageSize.height && t.box.x + t.box.width > 0 && t.box.y + t.box.height > 0;
       const x = Math.max(0, Math.floor(t.box.x - pad));
       const y = Math.max(0, Math.floor(t.box.y - pad));
       const clip = {
@@ -248,6 +252,7 @@ export async function snapshot(browser: Browser, cfg: AuditConfig): Promise<Snap
         width: Math.min(pageSize.width - x, Math.ceil(t.box.width + pad * 2)),
         height: Math.min(pageSize.height - y, Math.ceil(t.box.height + pad * 2)),
       };
+      if (!inside || clip.width < 1 || clip.height < 1) { t.offscreen = true; continue; }
       crops.set(t.index, await s.page.screenshot({ fullPage: true, clip, type: 'jpeg', quality: 85, scale: 'css' }));
     }
     await s.page.evaluate(`(${OVERLAY_JS})(null)`);

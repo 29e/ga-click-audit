@@ -49,7 +49,8 @@ function card(r: TargetResult, crop: Buffer | undefined): string {
   const dl = r.runs.find((x) => x.mode === 'hold')?.dataLayer ?? r.runs[0]?.dataLayer ?? [];
   return `
   <article class="card st-${r.status}" data-status="${r.status}" id="t${t.index}">
-    <div class="shot">${crop ? `<img src="${img(crop)}" alt="#${t.index}" loading="lazy">` : ''}</div>
+    <div class="shot">${crop ? `<img src="${img(crop)}" alt="#${t.index}" loading="lazy">`
+      : t.offscreen ? '<div class="noshot">画面の外にある要素のため画像なし<br><span>横スライドの先・開閉メニューの中など</span></div>' : ''}</div>
     <div class="body">
       <h3><span class="num">#${t.index}</span> <span class="tag ${r.status}">${STATUS_LABEL[r.status]}</span> ${esc(t.text || `<${t.tag}>`)}</h3>
       <div class="meta"><code>${esc(t.selector)}</code>${t.href ? ` → <code>${esc(t.href)}</code>` : ''}${t.linkTarget ? ` <span class="muted">(target=${esc(t.linkTarget)})</span>` : ''}</div>
@@ -99,6 +100,8 @@ export function renderReport(opts: {
   .card { display:grid; grid-template-columns:minmax(0,380px) minmax(0,1fr); gap:16px; background:var(--card); border:1px solid var(--line); border-left:6px solid var(--line); border-radius:8px; padding:16px; margin-bottom:12px; }
   .card.st-ng { border-left-color:var(--ng); } .card.st-warn { border-left-color:var(--warn); } .card.st-ok { border-left-color:var(--ok); }
   .shot img { width:100%; border:1px solid var(--line); border-radius:4px; }
+  .noshot { border:1px dashed var(--line); border-radius:4px; padding:24px 12px; text-align:center; color:var(--muted); font-size:13px; }
+  .noshot span { font-size:11px; }
   h3 { margin:0 0 4px; font-size:16px; }
   .num { color:var(--muted); }
   .tag { display:inline-block; font-size:12px; font-weight:bold; padding:0 8px; border-radius:4px; vertical-align:middle; }
