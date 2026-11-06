@@ -5,6 +5,7 @@ import { launchBrowser } from './browser.js';
 import { loadConfig, type AuditConfig, type Whitelist } from './config.js';
 import { draftWhitelist, judge, type TargetResult } from './judge.js';
 import { buildXlsx } from './export-xlsx.js';
+import { mergeSkipped } from './skipped.js';
 import { renderReport } from './report.js';
 import { pool, runOnce, snapshot, type Mode } from './runner.js';
 
@@ -52,6 +53,10 @@ export async function runAuditWith(
     log(`対象ページを読み込み: ${config.url}`);
     progress({ phase: 'snapshot', done: 0, total: 0 });
     const snap = await snapshot(browser, config);
+    for (const sc of snap.scenarios) {
+      if (sc.error) log(`シナリオ「${sc.name}」: ${sc.error}（このシナリオの要素は対象にしません）`);
+      else log(`シナリオ「${sc.name}」: クリック対象 ${sc.targets} 件`);
+    }
     const targets = opts.only?.length ? snap.targets.filter((t) => opts.only!.includes(t.index)) : snap.targets;
     if (!targets.length) throw new Error('クリック対象の要素が見つかりませんでした。URLと「対象セレクタ」を確認してください');
     log(`クリック対象 ${targets.length} 件（通常 ${config.normalRuns} 回 + 遷移停止 1 回ずつ）`);
@@ -75,7 +80,7 @@ export async function runAuditWith(
       judge(t, runs.filter((x) => x.index === t.index).map((x) => x.r), whitelist));
 
     await mkdir(outputDir, { recursive: true });
-    const html = renderReport({ config, results, overview: snap.overview, crops: snap.crops, startedAt, durationMs: Date.now() - startedAt.getTime(), observeOnly: !whitelist });
+    const html = renderReport({ config, results, overview: snap.overview, scenarios: snap.scenarios, skipped: mergeSkipped(snap.skipped, snap.scenarios), crops: snap.crops, startedAt, durationMs: Date.now() - startedAt.getTime(), observeOnly: !whitelist });
     const htmlPath = path.join(outputDir, 'index.html');
     await writeFile(htmlPath, html);
     const summary: AuditSummary = {
@@ -92,6 +97,10 @@ export async function runAuditWith(
       device: config.device,
       observeOnly: !whitelist,
       summary,
+      /** シナリオごとの結果（手順が失敗したものはその理由） */
+      scenarios: snap.scenarios.map(({ overview, ...rest }) => rest),
+      /** 安全のためクリックしなかった要素（ログアウト・退会・購入などらしいもの） */
+      skipped: snap.skipped,
       results,
     };
     await writeFile(path.join(outputDir, 'results.json'), JSON.stringify(resultsFile, null, 2));

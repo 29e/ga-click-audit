@@ -343,3 +343,28 @@ th.num { text-align: right; }
 .menu-pop a.menu-item { display: flex; gap: 8px; align-items: flex-start; padding: 7px 10px; border-radius: 6px; color: var(--fg); text-decoration: none; font-size: 13px; }
 .menu-pop a.menu-item:hover { background: var(--sunken); }
 .menu-pop a.menu-item .icon { margin-top: 2px; }
+
+.wl-row .warn-msg { grid-column: 1 / -1; color: #9a6200; font-size: 12px; margin-top: -2px; }
+@media (prefers-color-scheme: dark) { .wl-row .warn-msg { color: var(--st-warn); } }
+
+/* ---------- 実行前の確認・シナリオ ---------- */
+.dialog.wide { max-width: 860px; width: calc(100% - 32px); max-height: calc(100vh - 48px); display: flex; flex-direction: column; }
+.dialog.wide .preview-body { overflow: auto; min-height: 120px; margin-bottom: 14px; }
+.preview-count { font-size: 15px; margin: 6px 0 10px; }
+.preview-group { border: 1px solid var(--line); border-radius: 8px; margin-bottom: 8px; background: var(--surface); }
+.preview-group > summary { cursor: pointer; padding: 8px 12px; }
+.preview-group > :not(summary) { margin-left: 12px; margin-right: 12px; }
+.preview-table { max-height: 260px; overflow: auto; margin-bottom: 10px; border: 1px solid var(--line); border-radius: 6px; }
+.preview-table th { position: sticky; top: 0; }
+.preview-skipped { margin: 0 0 10px; padding-left: 20px; }
+.preview-img { max-width: calc(100% - 24px); max-height: 50vh; display: block; margin-bottom: 10px; border: 1px solid var(--line); }
+.scn-card { border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); padding: 12px 14px; margin-bottom: 12px; }
+.scn-head { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto; gap: 8px; align-items: end; margin-bottom: 10px; }
+.scn-head label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 3px; }
+.scn-steps { list-style: none; margin: 0 0 8px; padding: 0; counter-reset: step; }
+.scn-step { display: grid; grid-template-columns: 24px 150px minmax(0, 1fr) auto; gap: 8px; align-items: start; padding: 3px 0; }
+.scn-step .no { color: var(--muted); font-size: 12px; padding-top: 8px; text-align: right; }
+.scn-step .err { grid-column: 2 / -1; color: var(--danger); font-size: 12px; }
+.scn-step input.bad { border-color: var(--danger); }
+.scn-tools { display: flex; gap: 2px; }
+@media (max-width: 760px) { .scn-head { grid-template-columns: 1fr; } .scn-step { grid-template-columns: 24px 1fr; } .scn-step > :nth-child(3), .scn-step > :nth-child(4) { grid-column: 2; } }

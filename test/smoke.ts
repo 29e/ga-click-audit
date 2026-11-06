@@ -1,7 +1,7 @@
 // 動作確認: デモサイトで判定が想定どおりか / Basic認証の成功・失敗・未設定 / CSVの読み書き
 //   npm test
 import { createServer, type Server } from 'node:http';
-import { readFile, rm } from 'node:fs/promises';
+import { readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +12,7 @@ import { resolveConfig, type Whitelist } from '../src/config.js';
 import { filterStorageState, registrableDomain } from '../src/session-filter.js';
 import { checkEvent } from '../src/judge.js';
 import { parseCollect } from '../src/collect.js';
-import { regexTest, RegexTimeoutError } from '../src/safe-regex.js';
+import { regexRisk, regexTest, RegexTimeoutError } from '../src/safe-regex.js';
 import { csvToRows, rowsToCsv, rowsToWhitelist, whitelistToRows } from '../src/whitelist-rows.js';
 import { contextOptionsFor, DEVICES } from '../src/devices.js';
 import { chromium } from 'playwright';
@@ -21,6 +21,9 @@ import { buildXlsx, jpegSize, xlsxFileName } from '../src/export-xlsx.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const site = path.join(root, 'demo', 'site');
+
+/** デモサーバーが受けた POST（GA4の送信以外）。H1: 監査中に本番へ POST が届かないことの確認に使う */
+const demoPosts: string[] = [];
 
 function serve(port: number, auth?: { user: string; pass: string }): Promise<Server> {
   const s = createServer(async (req, res) => {
@@ -33,6 +36,7 @@ function serve(port: number, auth?: { user: string; pass: string }): Promise<Ser
     }
     const p = new URL(req.url ?? '/', 'http://x').pathname;
     if (p.endsWith('/collect')) { res.writeHead(204).end(); return; }
+    if (req.method === 'POST') demoPosts.push(p);
     try {
       const f = path.join(site, path.normalize(p === '/' ? 'index.html' : p));
       res.writeHead(200, { 'content-type': f.endsWith('.js') ? 'text/javascript' : 'text/html; charset=utf-8' }).end(await readFile(f));
@@ -139,6 +143,88 @@ try {
     await withImg.xlsx.load(await buildXlsx(file, { crops }) as any);
     assert.equal(withImg.getWorksheet('要素一覧')!.getImages().length, 9);
     assert.equal(xlsxFileName({ name: 'a/b:c', startedAt: '2026-11-06T01:02:00Z', device: 'iphone' }).replace(/_\d{8}_\d{4}_/, '_X_'), 'a_b_c_X_iPhone.xlsx');
+  });
+  await test('シナリオ: メニュー・モーダル・スクロールで出る要素も、手順を行ってからクリックできる', async () => {
+    demoPosts.length = 0;
+    const config = resolveConfig({
+      url: 'http://127.0.0.1:4791/scenario.html', ...quick,
+      scenarios: [
+        { name: 'メニューを開く', steps: [{ type: 'click', selector: '#menu-btn' }, { type: 'waitFor', selector: '#menu a' }] },
+        { name: 'モーダルを開く', scope: '.modal', steps: [{ type: 'click', selector: '#open-modal' }] },
+        { name: '一番下まで', steps: [{ type: 'scroll' }, { type: 'wait', ms: 800 }] },
+        { name: '手順が失敗する', steps: [{ type: 'click', selector: '#nope' }] },
+      ],
+    });
+    const dir = path.join(out, 'scn');
+    const r = await runAuditWith({ config, whitelist: null, outputDir: dir }, { log: () => {} });
+    const by = Object.fromEntries(r.results.map((x) => [x.target.text, x]));
+    const events = (t: string) => [...new Set(by[t].checks.map((c) => c.event.name))];
+    // 初期表示の要素
+    for (const t of ['メニュー', 'モーダルを開く', 'ヒーローのボタン']) { assert.ok(by[t], t); assert.equal(by[t].target.scenario, undefined, t); }
+    assert.deepEqual(events('ヒーローのボタン'), ['hero_click']);
+    // シナリオ: メニューの中（初期表示では見えない）
+    assert.equal(by['ニュース'].target.scenario, 'メニューを開く');
+    assert.deepEqual(events('ニュース'), ['menu_click']);
+    assert.deepEqual(events('設定'), ['menu_click']);
+    assert.equal(by['メニュー'].target.scenario, undefined, '初期表示にある要素は、シナリオで重ねて対象にしない');
+    // モーダル（固定表示。scope 内の要素すべて）
+    for (const t of ['OK', 'キャンセル', '閉じる']) assert.equal(by[t].target.scenario, 'モーダルを開く', t);
+    assert.deepEqual(events('OK'), ['modal_click']);
+    // スクロールで遅れて出る要素
+    assert.equal(by['遅れて出るボタン'].target.scenario, '一番下まで');
+    assert.deepEqual(events('遅れて出るボタン'), ['lazy_click']);
+    // 手順が失敗したシナリオは理由つきで記録され、ほかは続く
+    const file = JSON.parse(await readFile(path.join(dir, 'results.json'), 'utf8'));
+    const failed = file.scenarios.find((x: any) => x.name === '手順が失敗する');
+    assert.match(failed.error, /手順1.*クリック.*#nope/);
+    assert.equal(failed.targets, 0);
+    assert.equal(file.scenarios.find((x: any) => x.name === 'メニューを開く').targets, 4 - 1); // 退会する は押さない
+    // 退会らしい要素は押さず、理由つきで残す
+    assert.ok(file.scenarios[0].skipped.some((x: any) => x.text === '退会する'));
+    assert.equal(by['退会する'], undefined);
+    // レポートにも、シナリオの中で除外した要素まで含めて載る
+    const html = await readFile(path.join(dir, 'index.html'), 'utf8');
+    assert.match(html, /安全のためクリックしなかった要素（1件）/);
+    assert.match(html, /シナリオ: メニューを開く/);
+    assert.match(html, /手順が失敗したシナリオがあります/);
+    // 固定表示のモーダルの要素も、切り抜き画像が撮れている
+    assert.ok((await stat(path.join(dir, 'crops', `${by['OK'].target.index}.jpg`))).size > 500);
+    // H1: 「サーバーに送信」ボタン（fetch の POST）を押しても、デモサーバーには届かない
+    assert.ok(by['サーバーに送信']);
+    assert.deepEqual(demoPosts, [], `POST が届いた: ${demoPosts.join(',')}`);
+    // Excel にもシナリオ名が入る
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.readFile(path.join(dir, 'results.xlsx'));
+    const el = wb.getWorksheet('要素一覧')!;
+    const head = (el.getRow(1).values as string[]).filter(Boolean);
+    const col = head.indexOf('シナリオ') + 1;
+    assert.ok(col > 0);
+    const names = Array.from({ length: el.rowCount - 1 }, (_, i) => String(el.getRow(i + 2).getCell(col).value));
+    assert.ok(names.includes('初期表示') && names.includes('モーダルを開く'));
+  });
+  await test('シナリオ: 手順の途中の POST も遮断する（H1）', async () => {
+    demoPosts.length = 0;
+    const config = resolveConfig({
+      url: 'http://127.0.0.1:4791/scenario.html', ...quick,
+      scenarios: [{ name: '送信ボタンを押してから', steps: [{ type: 'click', selector: '#menu-btn' }, { type: 'click', selector: '#post-btn' }] }],
+    });
+    await runAuditWith({ config, whitelist: null, outputDir: path.join(out, 'scn-post') }, { log: () => {}, only: [1] });
+    const file = JSON.parse(await readFile(path.join(out, 'scn-post', 'results.json'), 'utf8'));
+    assert.deepEqual(demoPosts, [], `手順の POST が届いた: ${demoPosts.join(',')}`);
+    assert.ok(file.scenarios[0].targets >= 1);
+  });
+  await test('シナリオ: 設定の検証（手順の不足・不正な値・上限）', async () => {
+    const bad = (scenarios: unknown) => assert.throws(() => resolveConfig({ url: 'http://x/', scenarios } as any), /シナリオ/);
+    bad([{ name: '', steps: [{ type: 'click', selector: '#a' }] }]);
+    bad([{ name: 'a', steps: [{ type: 'click' }] }]);
+    bad([{ name: 'a', steps: [{ type: 'wait', ms: 999999 }] }]);
+    bad([{ name: 'a', steps: [{ type: 'press', value: 'bad key!' }] }]);
+    bad([{ name: 'a', steps: [{ type: 'zzz' }] }]);
+    bad([{ name: 'a', steps: [] }]);
+    bad(Array.from({ length: 21 }, (_, i) => ({ name: `n${i}`, steps: [{ type: 'wait', ms: 1 }] })));
+    assert.equal(resolveConfig({ url: 'http://x/', scenarios: [{ name: '', steps: [] }] }).scenarios, undefined);
+    const ok = resolveConfig({ url: 'http://x/', scenarios: [{ name: ' a ', scope: ' .m ', steps: [{ type: 'fill', selector: ' #q ', value: 'x' }, { type: 'press', value: 'Enter' }, { type: 'scroll' }] }] }).scenarios!;
+    assert.deepEqual(ok, [{ name: 'a', scope: '.m', steps: [{ type: 'fill', selector: '#q', value: 'x' }, { type: 'press', value: 'Enter' }, { type: 'scroll' }] }]);
   });
   await test('Basic認証: 正しい認証情報で通る', async () => {
     const r = await runAuditWith({
@@ -289,6 +375,12 @@ try {
     assert.equal(regexTest('^item_\\d+$', 'item_x'), false);
     assert.throws(() => regexTest('^(a+)+$', 'a'.repeat(60) + '!', 50), RegexTimeoutError);
     assert.throws(() => regexTest('(', 'x'));
+  });
+  await test('M6: 保存時に、判定が遅くなるおそれのある正規表現だけ警告する', async () => {
+    for (const bad of ['^(a+)+$', '(.*)*x', '^(\\w+\\s?)+$', '(x+x+)+y', '^(a|aa)+$']) assert.ok(regexRisk(bad), `警告が出るはず: ${bad}`);
+    for (const good of ['^https?://', '^[A-Z0-9_-]{1,40}$', '^(download|favorite)$', '\\.html$', '^/(a|b)/\\d+$', 'login|id\\.example\\.com']) assert.equal(regexRisk(good), null, `警告は不要: ${good}`);
+    assert.match(regexRisk('(')!, /読めません/);
+    assert.match(regexRisk('a'.repeat(300))!, /長すぎ/);
   });
   await test('L2: CSV 書き出しは数式で始まるセルに先頭にアポストロフィを付け、読み込みで元に戻る', async () => {
     const rows = [{ event: '=HYPERLINK("http://evil.example/","x")', param: '+cmd', kind: 'required' as const, values: '@SUM(1)' }, { event: "'quoted", param: '-a', kind: 'optional' as const, values: '' }];

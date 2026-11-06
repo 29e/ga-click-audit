@@ -70,7 +70,40 @@ export interface AuditConfig {
    * （npm の install スクリプトが止められて Chromium を落とせていない環境でも動くように）
    */
   browser: BrowserChoice;
+  /**
+   * シナリオ: 開閉メニュー・モーダル・スクロールで出る要素など、ページを開いただけでは押せない要素を
+   * 「手順を行ってから押す」ための設定。ページを開いた直後の要素（初期表示）は、シナリオがなくても常に対象になる
+   */
+  scenarios?: Scenario[];
+  /** 管理画面で、実行の前にクリックする要素の一覧を見せて確認する（ログイン状態を使うとき推奨）。CLIには関係しない */
+  confirmBeforeRun?: boolean;
 }
+
+export type ScenarioStepType = 'click' | 'hover' | 'fill' | 'press' | 'scroll' | 'wait' | 'waitFor';
+
+export interface ScenarioStep {
+  type: ScenarioStepType;
+  /** click / hover / fill / waitFor で押す・入力する要素（CSSセレクタ）。scroll は省略するとページの一番下まで */
+  selector?: string;
+  /** fill: 入力する文字 / press: キー名（Enter, Escape, Tab, ArrowDown など） */
+  value?: string;
+  /** wait: 待つ時間(ms)。最大10000 */
+  ms?: number;
+}
+
+export interface Scenario {
+  /** 画面とレポートに出す名前（例: ハンバーガーメニューを開く） */
+  name: string;
+  /** ページを開いたあとに順に行う手順 */
+  steps: ScenarioStep[];
+  /**
+   * クリック対象を探す範囲（CSSセレクタ。例: .modal）。指定すると、その中の要素を（初期表示にあるものも含めて）すべて対象にする。
+   * 省略すると、手順のあとで新しく押せるようになった要素だけを対象にする
+   */
+  scope?: string;
+}
+
+export const SCENARIO_LIMITS = { scenarios: 20, steps: 30, name: 60, selector: 500, value: 500, waitMs: 10_000 } as const;
 
 export type StorageState = Exclude<BrowserContextOptions['storageState'], string | undefined>;
 
@@ -136,6 +169,61 @@ export interface LoadedConfig {
   outputDir: string;
 }
 
+const STEP_TYPES: ScenarioStepType[] = ['click', 'hover', 'fill', 'press', 'scroll', 'wait', 'waitFor'];
+const NEEDS_SELECTOR: ScenarioStepType[] = ['click', 'hover', 'fill', 'waitFor'];
+const STEP_LABEL: Record<ScenarioStepType, string> = { click: 'クリック', hover: 'マウスを乗せる', fill: '文字を入力', press: 'キーを押す', scroll: 'スクロール', wait: '待つ', waitFor: '表示されるまで待つ' };
+export const stepLabel = (t: ScenarioStepType) => STEP_LABEL[t] ?? t;
+
+/** シナリオを検証して整える（空の名前・手順が空のシナリオは捨てる）。不正なら、どのシナリオのどの手順かを示して例外にする */
+export function normalizeScenarios(raw: unknown): Scenario[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) throw new Error('シナリオの形が正しくありません');
+  const L = SCENARIO_LIMITS;
+  if (raw.length > L.scenarios) throw new Error(`シナリオは ${L.scenarios} 件までです`);
+  const out: Scenario[] = [];
+  raw.forEach((sc, i) => {
+    const at = `シナリオ${i + 1}`;
+    if (!sc || typeof sc !== 'object') throw new Error(`${at}: 形が正しくありません`);
+    const name = String((sc as Scenario).name ?? '').trim();
+    const stepsRaw = (sc as Scenario).steps;
+    if (!name && (!Array.isArray(stepsRaw) || stepsRaw.length === 0)) return; // 空の行
+    if (!name) throw new Error(`${at}: 名前を入れてください`);
+    if (name.length > L.name) throw new Error(`${at}: 名前は ${L.name} 文字までです`);
+    if (!Array.isArray(stepsRaw)) throw new Error(`${at}「${name}」: 手順がありません`);
+    if (stepsRaw.length > L.steps) throw new Error(`${at}「${name}」: 手順は ${L.steps} 件までです`);
+    const steps = stepsRaw.map((st: ScenarioStep, j: number) => {
+      const where = `${at}「${name}」の手順${j + 1}`;
+      if (!st || typeof st !== 'object' || !STEP_TYPES.includes(st.type)) throw new Error(`${where}: 種類が正しくありません`);
+      const step: ScenarioStep = { type: st.type };
+      const selector = typeof st.selector === 'string' ? st.selector.trim() : '';
+      if (selector.length > L.selector) throw new Error(`${where}: セレクタが長すぎます（${L.selector}文字まで）`);
+      if (NEEDS_SELECTOR.includes(st.type) && !selector) throw new Error(`${where}（${stepLabel(st.type)}）: 要素のセレクタを入れてください`);
+      if (selector) step.selector = selector;
+      if (st.type === 'fill') {
+        const value = String(st.value ?? '');
+        if (value.length > L.value) throw new Error(`${where}: 入力する文字が長すぎます（${L.value}文字まで）`);
+        step.value = value;
+      }
+      if (st.type === 'press') {
+        const key = String(st.value ?? '').trim();
+        if (!/^[A-Za-z0-9+]{1,30}$/.test(key)) throw new Error(`${where}: キー名を入れてください（例: Enter, Escape, Tab, ArrowDown）`);
+        step.value = key;
+      }
+      if (st.type === 'wait') {
+        const ms = Number(st.ms);
+        if (!Number.isFinite(ms) || ms < 0 || ms > L.waitMs) throw new Error(`${where}: 待つ時間は 0〜${L.waitMs}ms で入れてください`);
+        step.ms = Math.round(ms);
+      }
+      return step;
+    });
+    if (!steps.length) throw new Error(`${at}「${name}」: 手順を1つ以上入れてください`);
+    const scope = typeof (sc as Scenario).scope === 'string' ? (sc as Scenario).scope!.trim() : '';
+    if (scope.length > L.selector) throw new Error(`${at}「${name}」: 範囲のセレクタが長すぎます`);
+    out.push({ name, steps, ...(scope ? { scope } : {}) });
+  });
+  return out.length ? out : undefined;
+}
+
 /** 既定値を埋めて検証する（CLIのYAMLと管理画面の保存データの両方から使う） */
 export function resolveConfig(raw: Partial<AuditConfig>): AuditConfig {
   if (!raw.url) throw new Error('URL がありません');
@@ -152,6 +240,7 @@ export function resolveConfig(raw: Partial<AuditConfig>): AuditConfig {
   } as AuditConfig;
   if (!isDevice(config.device)) throw new Error(`端末は pc / iphone / android のどれかにしてください: ${config.device}`);
   if (config.network.allowHosts && config.network.allowHosts.length === 0) config.network.allowHosts = undefined;
+  config.scenarios = normalizeScenarios(config.scenarios);
   const basic = config.auth?.basic;
   if (basic && !basic.username) config.auth = undefined;
   return config;

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>デモ: シナリオ用ページ</title>
+<style>
+  body { font-family: sans-serif; margin: 0; background: #f6f7f9; color: #222; }
+  header { background: #1f3b73; color: #fff; padding: 12px 20px; display: flex; justify-content: space-between; align-items: center; }
+  button, a.btn { font-size: 15px; padding: 8px 16px; border-radius: 6px; border: 1px solid #1f3b73; background: #fff; color: #1f3b73; cursor: pointer; text-decoration: none; margin: 4px; display: inline-block; }
+  #menu { position: absolute; right: 12px; top: 56px; background: #fff; border: 1px solid #ccd; border-radius: 8px; padding: 8px; z-index: 5; display: flex; flex-direction: column; }
+  #menu[hidden], .modal[hidden] { display: none; }
+  .modal { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); background: #fff; border: 2px solid #1f3b73; border-radius: 10px; padding: 20px; z-index: 10; box-shadow: 0 8px 30px rgba(0,0,0,.3); }
+  main { max-width: 760px; margin: 20px auto; padding: 0 16px; }
+  .spacer { height: 1500px; background: linear-gradient(#f6f7f9, #e3e8f2); border-radius: 8px; margin-top: 16px; }
+</style>
+<script src="mini-gtm.js"></script>
+</head>
+<body>
+<header>
+  <strong>シナリオ用ページ</strong>
+  <button id="menu-btn" aria-expanded="false">メニュー</button>
+</header>
+<nav id="menu" hidden>
+  <a class="btn" href="next.html?from=menu" data-ga-event="menu_click" data-ga-params='{"item":"news"}'>ニュース</a>
+  <button data-ga-event="menu_click" data-ga-params='{"item":"settings"}'>設定</button>
+  <button id="post-btn" onclick="fetch('/post-test', { method: 'POST' })">サーバーに送信</button>
+  <button id="delete-btn" data-ga-event="menu_click" data-ga-params='{"item":"delete"}'>退会する</button>
+</nav>
+<main>
+  <button id="open-modal">モーダルを開く</button>
+  <button data-ga-event="hero_click" data-ga-params='{"area":"hero"}'>ヒーローのボタン</button>
+  <div class="spacer"></div>
+  <div id="lazy"></div>
+</main>
+<div class="modal" id="modal" role="dialog" hidden>
+  <p>これはモーダルです</p>
+  <button data-ga-event="modal_click" data-ga-params='{"btn":"ok"}'>OK</button>
+  <button data-ga-event="modal_click" data-ga-params='{"btn":"cancel"}'>キャンセル</button>
+  <button id="close-modal">閉じる</button>
+</div>
+<script>
+  var menu = document.getElementById('menu'), mb = document.getElementById('menu-btn');
+  mb.addEventListener('click', function () { menu.hidden = !menu.hidden; mb.setAttribute('aria-expanded', String(!menu.hidden)); });
+  var modal = document.getElementById('modal');
+  document.getElementById('open-modal').addEventListener('click', function () { modal.hidden = false; });
+  document.getElementById('close-modal').addEventListener('click', function () { modal.hidden = true; });
+  // 一番下までスクロールすると、遅れてボタンが出る（無限スクロール・遅延読み込みの代わり）
+  var lazyDone = false;
+  function lazy() {
+    if (lazyDone || window.innerHeight + window.scrollY < document.documentElement.scrollHeight - 40) return;
+    lazyDone = true;
+    setTimeout(function () {
+      var b = document.createElement('button');
+      b.textContent = '遅れて出るボタン';
+      b.setAttribute('data-ga-event', 'lazy_click');
+      b.setAttribute('data-ga-params', '{"area":"bottom"}');
+      document.getElementById('lazy').appendChild(b);
+    }, 200);
+  }
+  window.addEventListener('scroll', lazy, { passive: true });
+</script>
+</body>
+</html>

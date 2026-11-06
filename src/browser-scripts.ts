@@ -127,23 +127,43 @@ export const ENUMERATE_JS = `(args) => {
   const isDanger = (el) => [el.innerText, el.getAttribute('href'), el.getAttribute('aria-label'), el.id, typeof el.className === 'string' ? el.className : '', el.value]
     .some((v) => v && DANGER.test(v));
   const out = [];
-  for (const el of document.querySelectorAll(args.selector)) {
+  const skipped = [];
+  const skip = (el, reason) => {
+    if (skipped.length >= 100) return;
+    skipped.push({
+      reason,
+      tag: el.tagName.toLowerCase(),
+      text: (el.innerText || el.getAttribute('aria-label') || el.value || '').trim().replace(/\\s+/g, ' ').slice(0, 80),
+      href: el.getAttribute('href') || undefined,
+    });
+  };
+  // シナリオ: 範囲(scope)があればその中だけ、なければ「初期表示にはなかった（known に無い）要素」だけを対象にする
+  const known = args.known ? new Set(args.known) : null;
+  const roots = args.scope ? Array.from(document.querySelectorAll(args.scope)) : [document];
+  const seen = new Set();
+  const candidates = [];
+  for (const root of roots) for (const el of root.querySelectorAll(args.selector)) { if (!seen.has(el)) { seen.add(el); candidates.push(el); } }
+  for (const el of candidates) {
     if (out.length >= args.max) break;
     if (!isVisible(el)) continue;
-    if (args.excludeLogout && isLogout(el)) continue;
-    if (args.excludeDangerous && isDanger(el)) continue;
     if (ex && el.closest(ex)) continue;
+    if (args.excludeLogout && isLogout(el)) { skip(el, 'ログアウト・サインアウトらしい'); continue; }
+    if (args.excludeDangerous && isDanger(el)) { skip(el, '退会・削除・購入などらしい'); continue; }
     const r = el.getBoundingClientRect();
+    const path = cssPath(el);
+    if (known && !args.scope && known.has(path)) continue;
     out.push({
-      selector: cssPath(el),
+      selector: path,
       tag: el.tagName.toLowerCase(),
       text: (el.innerText || el.getAttribute('aria-label') || el.value || '').trim().replace(/\\s+/g, ' ').slice(0, 80),
       href: el.getAttribute('href') || undefined,
       linkTarget: el.getAttribute('target') || undefined,
       box: { x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: r.height },
+      // ビューポート上の位置（固定表示の要素・スクロール後の撮影用）
+      vbox: { x: r.left, y: r.top, width: r.width, height: r.height },
     });
   }
-  return out;
+  return { targets: out, skipped };
 }`;
 
 /** 枠と番号の印を描く（null で消す）。引数: { marks: [{x,y,width,height,label,color}] } | null */
@@ -153,7 +173,7 @@ export const OVERLAY_JS = `(args) => {
   if (!args) return;
   const root = document.createElement('div');
   root.id = '__ga_audit_overlay';
-  root.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;';
+  root.style.cssText = 'position:' + (args.fixed ? 'fixed' : 'absolute') + ';left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;';
   for (const m of args.marks) {
     const b = document.createElement('div');
     b.style.cssText = 'position:absolute;box-sizing:border-box;border:3px solid ' + m.color + ';border-radius:4px;box-shadow:0 0 0 2px rgba(255,255,255,.8);'

@@ -24,3 +24,25 @@ export function regexTest(pattern: string, s: string, timeoutMs = 100): boolean 
     ctx.p = ctx.s = undefined;
   }
 }
+
+/** 試し打ちに使う文字列（よくある「終わらなくなる」入力の形） */
+const PROBES = ['a', '0', ' ', '-', '/', '.', 'x1'].flatMap((c) => [`${c.repeat(28)}!`, `${c.repeat(28)}`]);
+
+/**
+ * 保存しようとしている正規表現が、判定のときに遅くなる（ReDoS）おそれがあれば理由を返す。止めはせず警告だけ出す。
+ *  - 量指定子の入れ子（`(a+)+`・`(.*)*`・`(\w+\s?)+`）
+ *  - 実際に試し打ちして時間がかかる
+ */
+export function regexRisk(pattern: string): string | null {
+  try { new RegExp(pattern); } catch { return '正規表現として読めません'; }
+  if (pattern.length > 200) return '長すぎます（200文字以内を推奨）';
+  if (/\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,\d*\})(?:[^()\\]|\\.)*\)(?:[+*]|\{\d+,\d*\})/.test(pattern)) {
+    return '繰り返し（+ や *）の中にさらに繰り返しがあります（例: (a+)+）。値によっては判定が終わらなくなります';
+  }
+  for (const s of PROBES) {
+    try { regexTest(pattern, s, 50); } catch (e) {
+      if (e instanceof RegexTimeoutError) return '試しに判定したら時間がかかりました。値によっては判定が終わらなくなります';
+    }
+  }
+  return null;
+}

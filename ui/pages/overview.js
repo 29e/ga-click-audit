@@ -1,7 +1,7 @@
 // 「実行と結果」タブ: 実行・進み具合・最新の結果・推移・履歴
 import { h, icon, api, toast, confirmDialog, every, state, refreshProjects, summaryChips, runStatusChip, fmtDate, fmtAgo, fmtDur, fmtSec, DEVICE, DEVICE_ICON, devOf, PHASES } from '../lib.js';
 import { trendChart } from '../chart.js';
-import { runButton, excelMenu } from './common.js';
+import { runButton, excelMenu, confirmRun } from './common.js';
 
 export async function overviewTab(root, p) {
   let runs = await api('GET', `/api/projects/${p.id}/runs`);
@@ -136,6 +136,7 @@ export async function overviewTab(root, p) {
     e.preventDefault();
     const sel = btn.parentElement.querySelector('select');
     const nums = only.value.split(/[,\s]+/).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (!(await confirmRun(p))) return;
     try {
       await api('POST', `/api/projects/${p.id}/runs`, { device: sel.value, headed: headed.checked, only: nums.length ? nums : undefined });
       toast('監査を開始しました');

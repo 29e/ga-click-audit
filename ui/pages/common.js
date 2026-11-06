@@ -11,6 +11,72 @@ export async function startRun(projectId, opts = {}) {
   } catch (e) { toast(e.message, 'error'); return false; }
 }
 
+/**
+ * クリックする要素の一覧を、実際にはクリックせずに見せるダイアログ。
+ * 「この内容で実行」を押したら true、閉じたら false を返す。
+ * opts.override に画面で編集中の設定（未保存）を渡すと、その設定で調べる（シナリオを「試す」）。
+ */
+export function showPreview(p, opts = {}) {
+  return new Promise((resolve) => {
+    let result = false;
+    const body = h('div', { class: 'preview-body' },
+      h('div', { class: 'row muted' }, icon('refresh', 'spin'), '対象ページを開いて、クリックする要素を調べています…（数十秒かかることがあります。クリックはしません）'));
+    const actions = h('div', { class: 'dialog-actions' });
+    const dlg = h('dialog', { class: 'dialog wide' }, h('h3', {}, opts.title || 'クリックする要素の確認'), body, actions);
+    const close = (v) => { result = v; dlg.close(); };
+    const cancel = h('button', { class: 'btn', onclick: () => close(false) }, opts.runLabel ? 'キャンセル' : '閉じる');
+    actions.append(cancel);
+    dlg.addEventListener('close', () => { dlg.remove(); resolve(result); });
+    document.body.append(dlg);
+    dlg.showModal();
+
+    api('POST', `/api/projects/${p.id}/preview`, opts.override ? { config: opts.override } : {}).then((r) => {
+      const groups = new Map();
+      for (const t of r.targets) {
+        const k = t.scenario || '初期表示';
+        if (!groups.has(k)) groups.set(k, []);
+        groups.get(k).push(t);
+      }
+      const skippedAll = [...r.skipped.map((x) => ({ ...x, where: '初期表示' })), ...r.scenarios.flatMap((sc) => sc.skipped.map((x) => ({ ...x, where: sc.name })))];
+      const nodes = [
+        h('div', { class: 'small muted' }, h('code', {}, r.url)),
+        h('div', { class: 'preview-count' }, h('b', {}, `${r.targets.length}件`), ' の要素をクリックします',
+          r.scenarios.length ? h('span', { class: 'muted' }, `（初期表示 ${(groups.get('初期表示') || []).length}件 ＋ シナリオ ${r.scenarios.length}件分）`) : null),
+        ...r.scenarios.filter((sc) => sc.error).map((sc) => h('div', { class: 'error-box' }, icon('alert'), h('div', {}, h('b', {}, `シナリオ「${sc.name}」の手順が失敗しました`), h('div', {}, sc.error), h('div', { class: 'small' }, 'このシナリオの要素は、今のままだと対象になりません。')))),
+        ...[...groups].map(([name, list]) => h('details', { class: 'preview-group', open: groups.size <= 3 || name === '初期表示' ? '' : null },
+          h('summary', {}, h('b', {}, name), h('span', { class: 'muted' }, `（${list.length}件）`)),
+          h('div', { class: 'table-wrap preview-table' }, h('table', {},
+            h('thead', {}, h('tr', {}, h('th', { class: 'num' }, '番号'), h('th', {}, '要素の文字'), h('th', {}, 'リンク先'))),
+            h('tbody', {}, list.map((t) => h('tr', {}, h('td', { class: 'num' }, t.index), h('td', {}, t.text || h('code', {}, `<${t.tag}>`), t.offscreen ? h('span', { class: 'tag', style: 'margin-left:6px' }, '画面の外') : null), h('td', { class: 'small' }, t.href ? h('code', {}, t.href) : '')))))))),
+        skippedAll.length ? h('details', { class: 'preview-group' },
+          h('summary', {}, h('b', {}, '安全のためクリックしない要素'), h('span', { class: 'muted' }, `（${skippedAll.length}件）`)),
+          h('div', { class: 'small muted', style: 'margin:6px 0' }, '「ログアウト」「退会・削除・購入」などらしい要素です。押すと本番のデータやログイン状態が変わるおそれがあるため押しません。'),
+          h('ul', { class: 'preview-skipped' }, skippedAll.map((x) => h('li', {}, x.text || `<${x.tag}>`, ' ', h('span', { class: 'muted small' }, `— ${x.reason}（${x.where}）`))))) : null,
+        r.overview ? h('details', { class: 'preview-group' }, h('summary', {}, h('b', {}, 'ページの画面（番号つき）')), h('img', { src: r.overview, class: 'preview-img', alt: '初期表示' })) : null,
+        ...r.scenarios.filter((sc) => sc.overview).map((sc) => h('details', { class: 'preview-group' }, h('summary', {}, h('b', {}, `シナリオ「${sc.name}」の画面`)), h('img', { src: sc.overview, class: 'preview-img', alt: sc.name })))];
+      // replaceChildren に null を渡すと「null」という文字が入ってしまうので、取り除く
+      body.replaceChildren(...nodes.filter(Boolean));
+      if (opts.runLabel) {
+        const run = h('button', { class: 'btn primary', onclick: () => close(true) }, icon('play'), opts.runLabel);
+        actions.append(run);
+        run.focus();
+      }
+    }).catch((e) => {
+      body.replaceChildren(h('div', { class: 'error-box' }, icon('alert'), e.message));
+    });
+  });
+}
+
+/**
+ * 実行の前に確認が要る設定（ログイン状態を保存してあり、確認を切っていない）なら、一覧を見せて確認を取る。
+ * 実行してよければ true。
+ */
+export async function confirmRun(p) {
+  const needs = !!p.session && p.config.confirmBeforeRun !== false;
+  if (!needs) return true;
+  return showPreview(p, { runLabel: 'この内容で実行', title: '実行の前に、クリックする要素を確認してください' });
+}
+
 export function projectTags(p) {
   const dev = p.config.device || 'pc';
   return h('div', { class: 'tags' },
@@ -40,6 +106,7 @@ export function runButton(p, { size = 'lg', disabled = false, onStarted } = {}) 
     e.preventDefault();
     e.stopPropagation();
     btn.disabled = true;
+    if (!(await confirmRun(p))) { btn.disabled = false; return; }
     const ok = await startRun(p.id, { device: sel.value });
     if (ok && onStarted) onStarted(); else btn.disabled = false;
   });

@@ -1,5 +1,5 @@
 import type { Browser, BrowserContext, Page, Route } from 'playwright';
-import type { AuditConfig } from './config.js';
+import { stepLabel, type AuditConfig, type ScenarioStep } from './config.js';
 import { ENUMERATE_JS, FLUSH_JS, OVERLAY_JS, PAGE_SIZE_JS, UNFLUSH_JS, initScript } from './browser-scripts.js';
 import { parseCollect } from './collect.js';
 import { regexTest } from './safe-regex.js';
@@ -17,6 +17,12 @@ export interface Target {
   box: Box;
   /** ページの表示範囲の外にある（横スライドの先・開閉メニューの中など）。切り抜き画像は撮らない */
   offscreen?: boolean;
+  /** シナリオ名（初期表示の要素には無い）。手順を行ってからクリックする */
+  scenario?: string;
+  /** cfg.scenarios の中の位置 */
+  scenarioIndex?: number;
+  /** ビューポート上の位置（列挙した時点。シナリオの撮影用） */
+  vbox?: Box;
 }
 
 export type Mode = 'normal' | 'hold';
@@ -90,6 +96,8 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
     blocked: [] as BlockedRequest[],
     blockedCount: 0,
     held: [] as Route[],
+    /** シナリオの手順を実行中（記録はしないが、副作用のある通信は記録中と同じように遮断する） */
+    inSteps: false,
     /** クリックしたドキュメントのID（初期スクリプトが振る）。SPAはURLが変わっても同じドキュメント */
     originDocId: null as string | null,
     /** クリック後にメインタブで新しいドキュメントが読み込まれた回数 */
@@ -180,7 +188,7 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
     // 記録中は GA4 送信以外の GET/HEAD 以外のリクエストを遮断する。
     // ログイン状態のまま fetch/XHR の POST 等で退会・削除・購入が実行されるのを防ぐ（遷移の差し替えでは防げない）
     const method = req.method().toUpperCase();
-    if (state.recording && !cfg.network.allowUnsafeRequests && method !== 'GET' && method !== 'HEAD' && !isCollect(req.url())) {
+    if ((state.recording || state.inSteps) && !cfg.network.allowUnsafeRequests && method !== 'GET' && method !== 'HEAD' && !isCollect(req.url())) {
       state.blockedCount++;
       if (state.blocked.length < 50) state.blocked.push({ method, url: req.url().slice(0, 2048) });
       await route.fulfill({ status: 204, body: '' });
@@ -267,32 +275,112 @@ async function gotoAndSettle(page: Page, cfg: AuditConfig) {
   await checkLogin(page, cfg);
 }
 
+export interface SkippedElement { reason: string; tag: string; text: string; href?: string }
+
+export interface ScenarioInfo {
+  name: string;
+  /** cfg.scenarios の中の位置 */
+  index: number;
+  /** この手順のあとに対象になった要素の数 */
+  targets: number;
+  /** 手順を行ったあとの画面（ビューポート。番号つき） */
+  overview?: Buffer;
+  /** 手順が失敗したときの理由（この場合そのシナリオの要素は対象にならない） */
+  error?: string;
+  skipped: SkippedElement[];
+}
+
 export interface Snapshot {
   targets: Target[];
-  /** 全要素に番号を振った全体図(JPEG) */
+  /** 全要素に番号を振った全体図(JPEG)。初期表示 */
   overview: Buffer;
   /** 要素ごとの切り抜き(JPEG) */
   crops: Map<number, Buffer>;
   pageSize: { width: number; height: number };
+  /** 初期表示で、安全のためクリックしないことにした要素 */
+  skipped: SkippedElement[];
+  scenarios: ScenarioInfo[];
 }
 
-/** クリック対象を集め、印付きのキャプチャを撮る（クリック前の状態） */
-export async function snapshot(browser: Browser, cfg: AuditConfig): Promise<Snapshot> {
+class ScenarioStepError extends Error {}
+
+/** シナリオの手順を順に行う。失敗したら「手順◯（種類 セレクタ）に失敗」と分かる例外にする */
+export async function runSteps(page: Page, steps: ScenarioStep[]) {
+  for (const [i, st] of steps.entries()) {
+    const where = `手順${i + 1}（${stepLabel(st.type)}${st.selector ? ` ${st.selector}` : ''}）`;
+    try {
+      const loc = st.selector ? page.locator(st.selector).first() : null;
+      switch (st.type) {
+        case 'click': await loc!.click({ timeout: 8_000, noWaitAfter: true }); break;
+        case 'hover': await loc!.hover({ timeout: 8_000 }); break;
+        case 'fill': await loc!.fill(st.value ?? '', { timeout: 8_000 }); break;
+        case 'press': if (loc) await loc.press(st.value!, { timeout: 8_000 }); else await page.keyboard.press(st.value!); break;
+        case 'scroll':
+          if (loc) await loc.scrollIntoViewIfNeeded({ timeout: 8_000 });
+          else await page.evaluate('window.scrollTo(0, document.documentElement.scrollHeight)');
+          break;
+        case 'wait': await page.waitForTimeout(st.ms ?? 500); break;
+        case 'waitFor': await loc!.waitFor({ state: 'visible', timeout: 8_000 }); break;
+      }
+    } catch (e: any) {
+      throw new ScenarioStepError(`${where}に失敗しました: ${String(e?.message ?? e).split('\n')[0]}`);
+    }
+    // 開閉・アニメーションが落ち着くのを少し待つ（待つ手順以外）
+    if (st.type !== 'wait') await page.waitForTimeout(300);
+  }
+}
+
+async function enumerate(page: Page, cfg: AuditConfig, extra: { scope?: string; known?: string[] } = {}) {
+  const args = { ...cfg.targets, excludeLogout: cfg.excludeLogout, excludeDangerous: cfg.excludeDangerous, ...extra };
+  const res: { targets: Omit<Target, 'index'>[]; skipped: SkippedElement[] } = await page.evaluate(`(${ENUMERATE_JS})(${JSON.stringify(args)})`);
+  return res;
+}
+
+/** ビューポートの中で、要素の周りを切り抜く（固定表示・スクロール後の要素でも位置がずれない）。画面の外ならそう伝える */
+async function cropInViewport(page: Page, t: Target): Promise<Buffer | null> {
+  const vp = page.viewportSize();
+  if (!vp) return null;
+  try {
+    const loc = page.locator(t.selector).first();
+    await loc.scrollIntoViewIfNeeded({ timeout: 3_000 });
+    const r: Box = await loc.evaluate((el) => { const b = el.getBoundingClientRect(); return { x: b.left, y: b.top, width: b.width, height: b.height }; });
+    if (r.x + r.width <= 0 || r.y + r.height <= 0 || r.x >= vp.width || r.y >= vp.height) return null;
+    await page.evaluate(`(${OVERLAY_JS})(${JSON.stringify({ fixed: true, marks: [{ ...r, label: `#${t.index}`, color: MARK_COLOR }] })})`);
+    const pad = 160;
+    const x = Math.max(0, Math.floor(r.x - pad));
+    const y = Math.max(0, Math.floor(r.y - pad));
+    const clip = { x, y, width: Math.min(vp.width - x, Math.ceil(r.width + pad * 2)), height: Math.min(vp.height - y, Math.ceil(r.height + pad * 2)) };
+    if (clip.width < 1 || clip.height < 1) return null;
+    return await page.screenshot({ clip, type: 'jpeg', quality: 85, scale: 'css' });
+  } catch { return null; }
+}
+
+/**
+ * クリック対象を集め、印付きのキャプチャを撮る（クリック前の状態）。
+ * 初期表示に加えて、シナリオごとに「手順を行ったあとの画面」からも集める。
+ * crops=false なら切り抜きは撮らない（実行前の確認用。速い）。
+ */
+export async function snapshot(browser: Browser, cfg: AuditConfig, opts: { crops?: boolean } = {}): Promise<Snapshot> {
+  const withCrops = opts.crops !== false;
   const s = await openSession(browser, cfg, 'hold');
+  let targets: Target[];
+  let overview: Buffer;
+  const crops = new Map<number, Buffer>();
+  let pageSize: { width: number; height: number };
+  let skipped: SkippedElement[];
   try {
     await gotoAndSettle(s.page, cfg);
-    const raw: Omit<Target, 'index'>[] = await s.page.evaluate(`(${ENUMERATE_JS})(${JSON.stringify({ ...cfg.targets, excludeLogout: cfg.excludeLogout, excludeDangerous: cfg.excludeDangerous })})`);
-    const targets: Target[] = raw.map((t, i) => ({ ...t, index: i + 1 }));
-    const pageSize: { width: number; height: number } = await s.page.evaluate(`(${PAGE_SIZE_JS})()`);
+    const found = await enumerate(s.page, cfg);
+    skipped = found.skipped;
+    targets = found.targets.map((t, i) => ({ ...t, index: i + 1 }));
+    pageSize = await s.page.evaluate(`(${PAGE_SIZE_JS})()`);
 
     const mark = (t: Target) => ({ ...t.box, label: `#${t.index}`, color: MARK_COLOR });
     await s.page.evaluate(`(${OVERLAY_JS})(${JSON.stringify({ marks: targets.map(mark) })})`);
-    const overview = await s.page.screenshot({ fullPage: true, type: 'jpeg', quality: 80, scale: 'css' });
+    overview = await s.page.screenshot({ fullPage: true, type: 'jpeg', quality: 80, scale: 'css' });
 
-    const crops = new Map<number, Buffer>();
     const pad = 160;
     for (const t of targets) {
-      await s.page.evaluate(`(${OVERLAY_JS})(${JSON.stringify({ marks: [mark(t)] })})`);
       // 要素がページの表示範囲の外にあると切り抜けない（スマホ幅の横スライド等）。そのときは画像なしで続ける
       const inside = t.box.x < pageSize.width && t.box.y < pageSize.height && t.box.x + t.box.width > 0 && t.box.y + t.box.height > 0;
       const x = Math.max(0, Math.floor(t.box.x - pad));
@@ -303,13 +391,49 @@ export async function snapshot(browser: Browser, cfg: AuditConfig): Promise<Snap
         height: Math.min(pageSize.height - y, Math.ceil(t.box.height + pad * 2)),
       };
       if (!inside || clip.width < 1 || clip.height < 1) { t.offscreen = true; continue; }
+      if (!withCrops) continue;
+      await s.page.evaluate(`(${OVERLAY_JS})(${JSON.stringify({ marks: [mark(t)] })})`);
       crops.set(t.index, await s.page.screenshot({ fullPage: true, clip, type: 'jpeg', quality: 85, scale: 'css' }));
     }
     await s.page.evaluate(`(${OVERLAY_JS})(null)`);
-    return { targets, overview, crops, pageSize };
   } finally {
     await s.close();
   }
+
+  // ---- シナリオ ----
+  const scenarios: ScenarioInfo[] = [];
+  const known = targets.map((t) => t.selector);
+  for (const [si, sc] of (cfg.scenarios ?? []).entries()) {
+    const info: ScenarioInfo = { name: sc.name, index: si, targets: 0, skipped: [] };
+    scenarios.push(info);
+    const ss = await openSession(browser, cfg, 'hold');
+    try {
+      await gotoAndSettle(ss.page, cfg);
+      ss.state.inSteps = true;
+      try { await runSteps(ss.page, sc.steps); } finally { ss.state.inSteps = false; }
+      const found = await enumerate(ss.page, cfg, { scope: sc.scope, known });
+      info.skipped = found.skipped;
+      const mine: Target[] = found.targets.map((t, i) => ({ ...t, index: targets.length + 1 + i, scenario: sc.name, scenarioIndex: si }));
+      // 画面（ビューポート）に番号つきで撮る。固定表示の要素（モーダル等）でも位置がずれない
+      const vp = ss.page.viewportSize();
+      const inView = mine.filter((t) => t.vbox && vp && t.vbox.x < vp.width && t.vbox.y < vp.height && t.vbox.x + t.vbox.width > 0 && t.vbox.y + t.vbox.height > 0);
+      await ss.page.evaluate(`(${OVERLAY_JS})(${JSON.stringify({ fixed: true, marks: inView.map((t) => ({ ...t.vbox, label: `#${t.index}`, color: MARK_COLOR })) })})`);
+      info.overview = await ss.page.screenshot({ type: 'jpeg', quality: 80, scale: 'css' });
+      await ss.page.evaluate(`(${OVERLAY_JS})(null)`);
+      for (const t of mine) {
+        if (!withCrops) continue;
+        const c = await cropInViewport(ss.page, t);
+        if (c) crops.set(t.index, c); else t.offscreen = true;
+      }
+      info.targets = mine.length;
+      targets = targets.concat(mine);
+    } catch (e: any) {
+      info.error = String(e?.message ?? e).split('\n')[0];
+    } finally {
+      await ss.close();
+    }
+  }
+  return { targets, overview, crops, pageSize, skipped, scenarios };
 }
 
 /** 1要素を1回クリックして、その間に出たGA4送信とdataLayerを集める */
@@ -318,6 +442,13 @@ export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target
   let error: string | undefined;
   try {
     await gotoAndSettle(s.page, cfg);
+    if (target.scenarioIndex !== undefined) {
+      // シナリオの要素は、手順を行って画面を同じ状態にしてからクリックする
+      const sc = cfg.scenarios?.[target.scenarioIndex];
+      if (!sc) throw new Error('シナリオが見つかりません（設定が変わった可能性があります）');
+      s.state.inSteps = true;
+      try { await runSteps(s.page, sc.steps); } finally { s.state.inSteps = false; }
+    }
     const loc = s.page.locator(target.selector).first();
     await loc.scrollIntoViewIfNeeded({ timeout: 5_000 });
     // クリック前にたまっている送信（読み込み時のイベント等）を先に吐き出させ、クリック由来と混ざらないようにする

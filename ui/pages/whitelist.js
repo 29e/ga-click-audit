@@ -43,6 +43,9 @@ export async function whitelistTab(root, p) {
   const list = h('div');
   const counter = h('span', { class: 'small muted' });
 
+  // 保存・取り込み時にサーバーが返す「遅くなるおそれのある正規表現」の警告（保存は止めない）
+  let warnings = new Map();
+  const setWarnings = (list) => { warnings = new Map((list || []).map((w) => [`${w.event}\u0000${w.param}`, w.message])); };
   const current = () => JSON.stringify([enabled.checked, allowUnlisted.checked, groupsToRows(global, groups)]);
   let initial = current();
 
@@ -75,13 +78,15 @@ export async function whitelistTab(root, p) {
     const match = (g) => !q || g.event.toLowerCase().includes(q) || g.params.some((x) => x.param.toLowerCase().includes(q));
     const paramRow = (g, x, i) => {
       const err = errs.get(`${g.id}:${i}`);
+      const warn = warnings.get(`${g.global ? '*' : g.event.trim()}\u0000${x.param.trim()}`);
       const inp = (key, ph, cls = '') => h('input', { type: 'text', value: x[key], placeholder: ph, class: cls, oninput: (e) => { x[key] = e.target.value; bar.update(); } });
       return h('div', { class: `wl-row ${err ? 'invalid' : ''}` },
         inp('param', 'パラメータ名', err && err.includes('重複') ? 'bad' : ''),
         g.global ? h('span', { class: 'small muted' }, '共通') : h('div', { class: 'seg' }, KIND.map(([k, l]) => h('button', { type: 'button', class: x.kind === k ? 'on' : '', onclick: () => { x.kind = k; render(); bar.update(); } }, l))),
         inp('values', '空なら問わない（例: a|b、/^https/）', err && err.includes('正規表現') ? 'bad' : ''),
         h('button', { class: 'btn ghost sm', title: 'パラメータを削除', 'aria-label': 'パラメータを削除', onclick: () => { g.params.splice(i, 1); render(); bar.update(); } }, icon('x')),
-        err ? h('div', { class: 'err' }, err) : null);
+        err ? h('div', { class: 'err' }, err) : null,
+        !err && warn ? h('div', { class: 'warn-msg' }, '注意: ', warn) : null);
     };
     const group = (g) => {
       const nameErr = errs.get(`${g.id}:name`);
@@ -129,6 +134,7 @@ export async function whitelistTab(root, p) {
       const csv = await decodeFile(file);
       const res = await api('POST', '/api/whitelist/csv-parse', { csv, base: groupsToRows(global, groups), mode: importMode });
       ({ global, groups } = rowsToGroups(res.rows));
+      setWarnings(res.warnings);
       render(); bar.update();
       toast(`CSVから ${res.imported} 行を${importMode === 'merge' ? '追加' : '読み込み'}ました（まだ保存していません）`);
     } catch (e) { toast(e.message, 'error'); }
@@ -194,10 +200,14 @@ export async function whitelistTab(root, p) {
       try {
         const res = await api('PUT', `/api/projects/${p.id}/whitelist`, { enabled: enabled.checked, allowUnlistedParams: allowUnlisted.checked, rows: groupsToRows(global, groups) });
         ({ global, groups } = rowsToGroups(res.rows));
+        setWarnings(res.warnings);
+        // 警告のあるイベントは開いて見せる
+        for (const g of groups) if ([...warnings.keys()].some((k) => k.startsWith(`${g.event}\u0000`))) g.open = true;
         initial = current();
         render();
         await refreshProjects();
-        toast('保存しました。次の実行から使われます');
+        if (warnings.size) toast(`保存しました。ただし ${warnings.size} 件の正規表現は、値によって判定が遅くなるおそれがあります（行に表示）`, 'error');
+        else toast('保存しました。次の実行から使われます');
       } catch (e) { toast(e.message, 'error'); }
     },
   });

@@ -4,6 +4,7 @@
  */
 import ExcelJS from 'exceljs';
 import type { Issue, ParamRole, Status, TargetResult } from './judge.js';
+import { mergeSkipped, type SkippedLike } from './skipped.js';
 
 export interface XlsxInput {
   url: string;
@@ -14,6 +15,9 @@ export interface XlsxInput {
   device?: string;
   observeOnly?: boolean;
   summary?: { ng: number; warn: number; ok: number; targets: number };
+  /** シナリオごとの結果（失敗したものは error） */
+  scenarios?: { name: string; targets: number; error?: string; skipped?: SkippedLike[] }[];
+  skipped?: { reason: string; tag: string; text: string; href?: string }[];
   results: TargetResult[];
 }
 
@@ -122,6 +126,17 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
     row.getCell(1).font = { bold: true };
     if (FILL[k]) row.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: FILL[k] } };
   }
+  if (input.scenarios?.length) {
+    ov.addRow([]);
+    ov.addRow(['シナリオ']).font = { bold: true };
+    for (const sc of input.scenarios) ov.addRow([sc.name, sc.error ? `手順が失敗: ${sc.error}` : `クリック対象 ${sc.targets} 件`]);
+  }
+  const skippedAll = mergeSkipped(input.skipped, input.scenarios);
+  if (skippedAll.length) {
+    ov.addRow([]);
+    ov.addRow([`クリックしなかった要素（${skippedAll.length}件）`]).font = { bold: true };
+    for (const x of skippedAll) ov.addRow([x.text || `<${x.tag}>`, `${x.reason}${x.href ? `（${x.href}）` : ''}`]);
+  }
   ov.addRow([]);
   ov.addRow(['シートの見方']).font = { bold: true };
   for (const line of [
@@ -135,6 +150,7 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
   const el = sheet(wb, '要素一覧', [
     { header: '番号', key: 'index', width: 6 },
     { header: '判定', key: 'status', width: 9 },
+    { header: 'シナリオ', key: 'scenario', width: 18, wrap: true },
     { header: '要素の文字', key: 'text', width: 30, wrap: true },
     { header: '種類', key: 'tag', width: 8 },
     { header: 'リンク先', key: 'href', width: 34, wrap: true },
@@ -154,6 +170,7 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
     const row = el.addRow({
       index: t.index,
       status: STATUS_LABEL[r.status],
+      scenario: t.scenario ?? '初期表示',
       text: clip(t.text || `<${t.tag}>`),
       tag: t.tag,
       href: clip(t.href),

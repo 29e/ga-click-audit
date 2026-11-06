@@ -5,15 +5,17 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { chmod, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import YAML from 'yaml';
 import type { Browser, BrowserContext } from 'playwright';
 import { AuditCancelled, runAuditWith, type Phase } from './audit.js';
 import { launchBrowser } from './browser.js';
-import { contextBaseOptions } from './runner.js';
+import { contextBaseOptions, snapshot } from './runner.js';
 import { resolveConfig, type Whitelist } from './config.js';
 import { filterStorageState } from './session-filter.js';
-import { regexTest } from './safe-regex.js';
+import { regexRisk, regexTest } from './safe-regex.js';
 import { isDevice, type DeviceChoice } from './devices.js';
 import { diffRuns, type RunResultsFile } from './diff.js';
 import { buildXlsx, xlsxFileName, type XlsxInput } from './export-xlsx.js';
@@ -38,9 +40,46 @@ class HttpError extends Error {
 
 interface Live { phase: Phase; done: number; total: number; log: string[]; ctrl: AbortController }
 const live = new Map<string, Live>();
+/** 実行前の確認（対象の一覧づくり）の最中。ブラウザを1つ使うので、監査とは同時にしない */
+let previewing = false;
+
+/**
+ * クリックする要素の一覧を、実際にクリックせずに作る（実行前の確認・シナリオを「試す」）。
+ * 画面で編集中の設定（未保存）を渡せる。保存済みのログイン状態・パスワードは、設定の保存と同じ規則で引き継ぐ。
+ */
+async function previewTargets(project: Project, override?: ProjectConfig) {
+  if (live.size || previewing) throw new HttpError(409, '別の監査（または対象の確認）を実行中です。終わってからやり直してください');
+  let config;
+  try {
+    config = resolveConfig(override ? mergeConfig(project.config, override) : project.config);
+  } catch (e: any) { throw new HttpError(400, e.message); }
+  config.storageState = project.session?.storageState;
+  previewing = true;
+  let browser: Browser | undefined;
+  const killer = setTimeout(() => { browser?.close().catch(() => {}); }, 3 * 60_000);
+  try {
+    ({ browser } = await launchBrowser(config.browser, true));
+    const snap = await snapshot(browser, config, { crops: false });
+    const b64 = (b?: Buffer) => (b ? `data:image/jpeg;base64,${b.toString('base64')}` : undefined);
+    return {
+      url: config.url,
+      device: config.device,
+      targets: snap.targets.map((t) => ({ index: t.index, text: t.text, tag: t.tag, href: t.href, selector: t.selector, scenario: t.scenario, offscreen: !!t.offscreen })),
+      skipped: snap.skipped,
+      scenarios: snap.scenarios.map((x) => ({ name: x.name, targets: x.targets, error: x.error, skipped: x.skipped, overview: b64(x.overview) })),
+      overview: b64(snap.overview),
+    };
+  } catch (e: any) {
+    throw e instanceof HttpError ? e : new HttpError(400, String(e?.message ?? e).split('\n')[0]);
+  } finally {
+    clearTimeout(killer);
+    previewing = false;
+    await browser?.close().catch(() => {});
+  }
+}
 
 async function startRun(project: Project, opts: { headed?: boolean; only?: number[]; device?: DeviceChoice }): Promise<RunMeta> {
-  if (live.size) throw new HttpError(409, '別の監査を実行中です。終わるか中止してから実行してください');
+  if (live.size || previewing) throw new HttpError(409, '別の監査（または対象の確認）を実行中です。終わるか中止してから実行してください');
   if (opts.device !== undefined && !isDevice(opts.device)) throw new HttpError(400, '端末は pc / iphone / android のどれかです');
   // 実行時に端末を選んだらその回だけ切り替える
   const config = resolveConfig({ ...project.config, ...(opts.device ? { device: opts.device } : {}) });
@@ -189,6 +228,30 @@ async function demoProject(): Promise<Project> {
   };
 }
 
+/** 保存した正規表現のうち、判定が遅くなるおそれのあるもの（M6: 保存は止めずに警告だけ返す） */
+function whitelistRegexWarnings(rows: WhitelistRow[]) {
+  const out: { event: string; param: string; message: string }[] = [];
+  for (const r of rows) {
+    const v = (r.values ?? '').trim();
+    if (v.length > 2 && v.startsWith('/') && v.endsWith('/')) {
+      const risk = regexRisk(v.slice(1, -1));
+      if (risk) out.push({ event: r.event, param: r.param, message: risk });
+    }
+  }
+  return out;
+}
+function configRegexWarnings(c: ProjectConfig) {
+  const out: { field: string; message: string }[] = [];
+  const check = (field: string, pattern: string | undefined) => {
+    if (!pattern) return;
+    const risk = regexRisk(pattern);
+    if (risk) out.push({ field, message: risk });
+  };
+  check('ログイン画面のURL', c.login?.loginUrlPattern);
+  for (const pt of c.collect?.pathPatterns ?? []) check('GA4送信とみなすパス', pt);
+  return out;
+}
+
 // ---------------- HTTP ----------------
 
 async function body<T>(req: IncomingMessage): Promise<T> {
@@ -228,6 +291,41 @@ async function sendFile(res: ServerResponse, base: string, rel: string) {
 }
 
 /** DNSリバインディング・他サイトからの操作を防ぐ */
+// ---------------- 起動トークン（L4） ----------------
+// 同じPCの別のプロセス・別のユーザーから管理画面のAPIを使われないよう、起動トークンを知っているブラウザだけに許す。
+// トークンは data/server-token（本人だけ読める）に置き、再起動しても同じものを使う（ブックマークが切れない）。
+const COOKIE = 'gca_session';
+let token = '';
+async function loadToken() {
+  if (process.env.GA_AUDIT_TOKEN) { token = process.env.GA_AUDIT_TOKEN; return; }
+  const file = path.join(DATA_DIR, 'server-token');
+  try { token = (await readFile(file, 'utf8')).trim(); } catch { /* 初回 */ }
+  if (token.length < 32) {
+    token = randomBytes(24).toString('base64url');
+    await mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
+    await writeFile(file, token, { mode: 0o600 });
+  }
+  await chmod(file, 0o600).catch(() => {});
+}
+const sameToken = (v: string | null | undefined) => {
+  if (!v) return false;
+  const a = Buffer.from(v), b = Buffer.from(token);
+  return a.length === b.length && timingSafeEqual(a, b);
+};
+function cookieToken(req: IncomingMessage) {
+  for (const part of String(req.headers.cookie ?? '').split(';')) {
+    const [k, ...v] = part.trim().split('=');
+    if (k === COOKIE) return decodeURIComponent(v.join('='));
+  }
+  return null;
+}
+const NEED_TOKEN_HTML = `<!doctype html><meta charset="utf-8"><title>GA Click Audit</title>
+<body style="font:15px/1.7 -apple-system,'Segoe UI','Hiragino Sans',Meiryo,sans-serif;max-width:560px;margin:80px auto;padding:0 16px;color:#1d2330">
+<h1 style="font-size:20px">管理画面を開くには、起動時に表示されたURLを使ってください</h1>
+<p>このPCの別のプログラムから操作されないよう、管理画面は起動トークンを知っているブラウザだけが使えます。</p>
+<p><code>npm start</code> を実行したターミナルに表示される <code>http://127.0.0.1:…/?token=…</code> のURLを開いてください（一度開けば、このブラウザでは以後そのまま使えます）。</p>
+</body>`;
+
 function guard(req: IncomingMessage) {
   const host = req.headers.host ?? '';
   if (host !== `${HOST}:${port}` && host !== `localhost:${port}`) throw new HttpError(403, 'このサーバーには 127.0.0.1 から接続してください');
@@ -252,6 +350,22 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   if (p.endsWith('/g/collect')) return send(res, 204, '');
 
   guard(req);
+
+  // 起動時のURL（?token=）で開いたら Cookie を渡して、トークンを消したURLへ移す
+  const qToken = url.searchParams.get('token');
+  if (qToken !== null && (p === '/' || p === '/index.html')) {
+    if (!sameToken(qToken)) { res.writeHead(401, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }); res.end(NEED_TOKEN_HTML); return; }
+    res.writeHead(302, {
+      location: '/', 'cache-control': 'no-store',
+      'set-cookie': `${COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict`,
+    });
+    res.end();
+    return;
+  }
+  if (!sameToken(cookieToken(req))) {
+    if (m === 'GET' && (p === '/' || p === '/index.html')) { res.writeHead(401, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-frame-options': 'SAMEORIGIN' }); res.end(NEED_TOKEN_HTML); return; }
+    throw new HttpError(401, '管理画面は起動時に表示されたURL（?token=…）から開いてください');
+  }
 
   if (p === '/' || p === '/index.html') return sendFile(res, UI_DIR, 'index.html');
   if (p.startsWith('/ui/')) return sendFile(res, UI_DIR, p.slice(4));
@@ -330,7 +444,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
       pr.config = mergeConfig(pr.config, b.config ?? {});
       pr.updatedAt = new Date().toISOString();
       await saveProject(pr);
-      return send(res, 200, publicProject(pr));
+      return send(res, 200, { ...publicProject(pr), warnings: configRegexWarnings(pr.config) });
     }
     if (m === 'DELETE') {
       if ([...live.keys()].length) throw new HttpError(409, '監査の実行中は削除できません');
@@ -372,20 +486,28 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
       try { pr.whitelist = b.enabled ? rowsToWhitelist(Array.isArray(b.rows) ? b.rows : [], !!b.allowUnlistedParams) : null; } catch (e: any) { throw new HttpError(400, e.message); }
       pr.updatedAt = new Date().toISOString();
       await saveProject(pr);
-      return send(res, 200, { enabled: !!pr.whitelist, allowUnlistedParams: !!pr.whitelist?.allowUnlistedParams, rows: whitelistToRows(pr.whitelist) });
+      const rows = whitelistToRows(pr.whitelist);
+      return send(res, 200, { enabled: !!pr.whitelist, allowUnlistedParams: !!pr.whitelist?.allowUnlistedParams, rows, warnings: whitelistRegexWarnings(rows) });
     }
   }
   if (p === '/api/whitelist/csv-parse' && m === 'POST') {
     const b = await body<{ csv: string; base?: WhitelistRow[]; mode?: 'replace' | 'merge' }>(req);
     let rows: WhitelistRow[];
     try { rows = csvToRows(b.csv ?? ''); } catch (e: any) { throw new HttpError(400, e.message); }
-    return send(res, 200, { rows: b.mode === 'merge' ? mergeRows(b.base ?? [], rows) : rows, imported: rows.length });
+    const merged = b.mode === 'merge' ? mergeRows(b.base ?? [], rows) : rows;
+    return send(res, 200, { rows: merged, imported: rows.length, warnings: whitelistRegexWarnings(merged) });
   }
   if (p === '/api/whitelist/csv-export' && m === 'POST') {
     const b = await body<{ rows: WhitelistRow[] }>(req);
     return send(res, 200, rowsToCsv(b.rows ?? []), 'text/csv; charset=utf-8');
   }
 
+  if ((mm = p.match(/^\/api\/projects\/([a-f0-9]+)\/preview$/)) && m === 'POST') {
+    const pr = await getProject(mm[1]);
+    if (!pr) throw new HttpError(404, '設定が見つかりません');
+    const b = await body<{ config?: ProjectConfig }>(req);
+    return send(res, 200, await previewTargets(pr, b.config));
+  }
   if ((mm = p.match(/^\/api\/projects\/([a-f0-9]+)\/runs$/))) {
     const pr = await getProject(mm[1]);
     if (!pr) throw new HttpError(404, '設定が見つかりません');
@@ -455,6 +577,7 @@ async function recoverStaleRuns() {
 }
 
 async function main() {
+  await loadToken();
   await recoverStaleRuns();
   const server = createServer((req, res) => {
     handle(req, res).catch((e: any) => {
@@ -473,8 +596,8 @@ async function main() {
     if (ok) break;
     if (i === 9) throw new Error(`ポート ${BASE_PORT}〜${port} がすべて使用中です`);
   }
-  const u = `http://${HOST}:${port}/`;
-  console.log(`\nGA Click Audit の管理画面: ${u}\n（終了するには Ctrl+C）\n`);
+  const u = `http://${HOST}:${port}/?token=${token}`;
+  console.log(`\nGA Click Audit の管理画面: ${u}\n（このURLは他の人に教えないでください。終了するには Ctrl+C）\n`);
   console.log(`データの保存先: ${DATA_DIR}`);
   openBrowser(u);
 }

@@ -1,6 +1,6 @@
 import type { AuditConfig } from './config.js';
 import type { ParamRole, Status, TargetResult } from './judge.js';
-import type { ObservedEvent, RunResult } from './runner.js';
+import type { ObservedEvent, RunResult, ScenarioInfo, SkippedElement } from './runner.js';
 import { DEVICE_LABEL } from './devices.js';
 
 const esc = (s: unknown) =>
@@ -52,6 +52,7 @@ function card(r: TargetResult, crop: Buffer | undefined): string {
     <div class="shot">${crop ? `<img src="${img(crop)}" alt="#${t.index}" loading="lazy">`
       : t.offscreen ? '<div class="noshot">画面の外にある要素のため画像なし<br><span>横スライドの先・開閉メニューの中など</span></div>' : ''}</div>
     <div class="body">
+      ${t.scenario ? `<div class="scn">シナリオ: ${esc(t.scenario)}</div>` : ''}
       <h3><span class="num">#${t.index}</span> <span class="tag ${r.status}">${STATUS_LABEL[r.status]}</span> ${esc(t.text || `<${t.tag}>`)}</h3>
       <div class="meta"><code>${esc(t.selector)}</code>${t.href ? ` → <code>${esc(t.href)}</code>` : ''}${t.linkTarget ? ` <span class="muted">(target=${esc(t.linkTarget)})</span>` : ''}</div>
       ${r.issues.length ? `<ul class="issues">${r.issues.map((i) => `<li class="${i.level}">${esc(i.message)}</li>`).join('')}</ul>` : ''}
@@ -66,10 +67,23 @@ function card(r: TargetResult, crop: Buffer | undefined): string {
   </article>`;
 }
 
+function scenarioNotice(list: ScenarioInfo[] | undefined): string {
+  const bad = (list ?? []).filter((x) => x.error);
+  if (!bad.length) return '';
+  return `<div class="notice"><b>手順が失敗したシナリオがあります。そのシナリオの要素は確認できていません。</b><ul>${bad.map((x) => `<li>「${esc(x.name)}」: ${esc(x.error)}</li>`).join('')}</ul></div>`;
+}
+
+function skippedNotice(list: SkippedElement[] | undefined): string {
+  if (!list || !list.length) return '';
+  return `<details class="overview"><summary>安全のためクリックしなかった要素（${list.length}件）</summary><ul>${list.map((x) => `<li>${esc(x.text || `<${x.tag}>`)}${x.href ? ` <code>${esc(x.href)}</code>` : ''} <span class="muted">— ${esc(x.reason)}</span></li>`).join('')}</ul><div class="muted small">「退会・削除・購入」などらしい要素は、実行すると本番のデータが変わるおそれがあるため押しません（設定で変えられます）。</div></details>`;
+}
+
 export function renderReport(opts: {
   config: AuditConfig;
   results: TargetResult[];
   overview: Buffer;
+  scenarios?: ScenarioInfo[];
+  skipped?: SkippedElement[];
   crops: Map<number, Buffer>;
   startedAt: Date;
   durationMs: number;
@@ -104,6 +118,9 @@ export function renderReport(opts: {
   .noshot span { font-size:11px; }
   h3 { margin:0 0 4px; font-size:16px; }
   .num { color:var(--muted); }
+  .scn { display:inline-block; font-size:12px; background:#eaf0fb; color:#27457a; border-radius:4px; padding:0 8px; margin-bottom:4px; }
+  .notice { background:var(--warn-bg); border:1px solid var(--line); border-radius:8px; padding:8px 12px; margin-bottom:12px; font-size:13px; }
+  .notice ul { margin:4px 0 0; padding-left:20px; }
   .tag { display:inline-block; font-size:12px; font-weight:bold; padding:0 8px; border-radius:4px; vertical-align:middle; }
   .tag.ng { background:var(--ng-bg); color:var(--ng); } .tag.warn { background:var(--warn-bg); color:var(--warn); } .tag.ok { background:var(--ok-bg); color:var(--ok); }
   .meta { font-size:12px; color:var(--muted); word-break:break-all; margin-bottom:8px; }
@@ -134,7 +151,10 @@ export function renderReport(opts: {
   </div>
 </header>
 <main>
+  ${scenarioNotice(opts.scenarios)}
+  ${skippedNotice(opts.skipped)}
   <details class="overview"><summary>ページ全体（番号＝下の各カード）</summary><img src="${img(opts.overview)}" alt="全体図"></details>
+  ${(opts.scenarios ?? []).filter((x) => x.overview).map((x) => `<details class="overview"><summary>シナリオ「${esc(x.name)}」の画面（${x.targets}件）</summary><img src="${img(x.overview!)}" alt="${esc(x.name)}"></details>`).join('')}
   ${sorted.map((r) => card(r, opts.crops.get(r.target.index))).join('')}
 </main>
 <script>

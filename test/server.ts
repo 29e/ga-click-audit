@@ -10,9 +10,13 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const data = await mkdtemp(path.join(tmpdir(), 'ga-click-audit-server-'));
 const PORT = 4799;
 const B = `http://127.0.0.1:${PORT}`;
+const TOKEN = 'test-token-0123456789abcdefghijklmnopqrstuvwxyz';
 const child = spawn(process.execPath, ['--import', 'tsx', path.join(root, 'src', 'server.ts')], {
-  cwd: root, env: { ...process.env, PORT: String(PORT), GA_AUDIT_DATA: data, GA_AUDIT_NO_OPEN: '1' }, stdio: ['ignore', 'pipe', 'pipe'],
+  cwd: root, env: { ...process.env, PORT: String(PORT), GA_AUDIT_DATA: data, GA_AUDIT_NO_OPEN: '1', GA_AUDIT_TOKEN: TOKEN }, stdio: ['ignore', 'pipe', 'pipe'],
 });
+// 以降の fetch は起動トークンの Cookie つき（L4）。トークンなしの確認は rawFetch で行う
+const rawFetch = globalThis.fetch;
+const fetch = (url: string, init: RequestInit = {}) => rawFetch(url, { ...init, headers: { ...(init.headers as Record<string, string> ?? {}), cookie: `gca_session=${TOKEN}` } });
 let out = '';
 child.stdout.on('data', (d) => { out += d; });
 child.stderr.on('data', (d) => { out += d; });
@@ -27,6 +31,20 @@ try {
   for (let i = 0; ; i++) {
     try { await fetch(`${B}/api/status`); break; } catch { if (i > 60) throw new Error(`サーバーが起動しません\n${out}`); await new Promise((r) => setTimeout(r, 500)); }
   }
+  await test('L4: 起動トークンが無いと画面もAPIも使えず、?token= で開くと Cookie を渡す', async () => {
+    assert.equal((await rawFetch(`${B}/api/projects`)).status, 401);
+    const top = await rawFetch(`${B}/`);
+    assert.equal(top.status, 401);
+    assert.match(await top.text(), /起動時に表示されたURL/);
+    assert.equal((await rawFetch(`${B}/api/projects`, { headers: { cookie: 'gca_session=wrong' } })).status, 401);
+    assert.equal((await rawFetch(`${B}/?token=wrong`, { redirect: 'manual' })).status, 401);
+    const ok = await rawFetch(`${B}/?token=${TOKEN}`, { redirect: 'manual' });
+    assert.equal(ok.status, 302);
+    assert.equal(ok.headers.get('location'), '/');
+    assert.match(ok.headers.get('set-cookie') ?? '', /gca_session=.+; Path=\/; HttpOnly; SameSite=Strict/);
+    // デモサイトと GA4 送信のダミーはトークンなしで使える（Playwright が開くため）
+    assert.equal((await rawFetch(`${B}/demo-site/index.html`)).status, 200);
+  });
   await test('画面とスクリプトを返す', async () => {
     const html = await (await fetch(`${B}/`)).text();
     assert.match(html, /GA Click Audit/);
@@ -76,6 +94,49 @@ try {
   });
   const put = (id: string, body: unknown) => fetch(`${B}/api/projects/${id}`, { method: 'PUT', headers: json, body: JSON.stringify(body) });
   const mk = async (config: unknown) => (await (await fetch(`${B}/api/projects`, { method: 'POST', headers: json, body: JSON.stringify({ name: 't', config }) })).json());
+  await test('シナリオ: 実行前の確認は、クリックせずに対象一覧を返し、未保存の設定でも試せる', async () => {
+    const base = { url: `${B}/demo-site/scenario.html`, settleMs: 200, waitAfterClickMs: 500, flushWaitMs: 300 };
+    const pr = await mk(base);
+    const post = (config?: unknown) => fetch(`${B}/api/projects/${pr.id}/preview`, { method: 'POST', headers: json, body: JSON.stringify(config ? { config } : {}) });
+    const plain = await (await post()).json();
+    assert.equal(plain.targets.length, 3);
+    assert.deepEqual(plain.scenarios, []);
+    assert.match(plain.overview, /^data:image\/jpeg;base64,/);
+    const withScn = await (await post({ ...base, scenarios: [{ name: 'メニューを開く', steps: [{ type: 'click', selector: '#menu-btn' }] }] })).json();
+    assert.equal(withScn.scenarios.length, 1);
+    assert.equal(withScn.scenarios[0].targets, 3, '退会する は除く');
+    assert.ok(withScn.scenarios[0].skipped.some((x: any) => x.text === '退会する'));
+    assert.ok(withScn.targets.some((t: any) => t.text === 'ニュース' && t.scenario === 'メニューを開く'));
+    // 保存はされていない
+    const saved = await (await fetch(`${B}/api/projects/${pr.id}`)).json();
+    assert.equal(saved.config.scenarios, undefined);
+    // 手順が失敗したシナリオは、理由つきで返る（全体は失敗にしない）
+    const failing = await (await post({ ...base, scenarios: [{ name: 'だめ', steps: [{ type: 'click', selector: '#nope' }] }] })).json();
+    assert.match(failing.scenarios[0].error, /手順1/);
+    assert.equal(failing.targets.length, 3);
+    // 不正な設定は 400
+    assert.equal((await post({ ...base, scenarios: [{ name: 'x', steps: [{ type: 'click' }] }] })).status, 400);
+    assert.equal((await fetch(`${B}/api/projects/000000000000/preview`, { method: 'POST', headers: json, body: '{}' })).status, 404);
+  });
+  await test('M6: ホワイトリストの保存・CSV取り込み・設定の保存で、危ない正規表現の警告を返す', async () => {
+    const pr = await mk({ url: `${B}/demo-site/index.html` });
+    const rows = [
+      { event: 'a', param: 'p1', kind: 'required', values: '/^(a+)+$/' },
+      { event: 'a', param: 'p2', kind: 'optional', values: '/^https?:\\/\\//' },
+    ];
+    const put = await (await fetch(`${B}/api/projects/${pr.id}/whitelist`, { method: 'PUT', headers: json, body: JSON.stringify({ enabled: true, rows }) })).json();
+    assert.equal(put.warnings.length, 1);
+    assert.deepEqual([put.warnings[0].event, put.warnings[0].param], ['a', 'p1']);
+    assert.match(put.warnings[0].message, /繰り返し/);
+    const csv = await (await fetch(`${B}/api/whitelist/csv-parse`, { method: 'POST', headers: json, body: JSON.stringify({ csv: 'event,param,kind,values\nb,q,required,"/(.*)*x/"\nb,r,required,ok\n' }) })).json();
+    assert.equal(csv.warnings.length, 1);
+    // 警告は保存を止めない（保存はされている）
+    const saved = await (await fetch(`${B}/api/projects/${pr.id}/whitelist`)).json();
+    assert.equal(saved.rows.length, 2);
+    const cfg = await (await fetch(`${B}/api/projects/${pr.id}`, { method: 'PUT', headers: json, body: JSON.stringify({ config: { url: `${B}/demo-site/index.html`, login: { loginUrlPattern: '^(a+)+$' } } }) })).json();
+    assert.equal(cfg.warnings.length, 1);
+    assert.match(cfg.warnings[0].field, /ログイン画面/);
+  });
   await test('L1: 全レスポンスに X-Frame-Options と frame-ancestors が付く', async () => {
     for (const p of ['/', '/api/status', '/ui/app.js']) {
       const r = await fetch(`${B}${p}`);
