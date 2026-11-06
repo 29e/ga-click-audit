@@ -22,7 +22,8 @@ export function h(tag, attrs = {}, ...children) {
 export async function api(method, path, body) {
   const res = await fetch(path, {
     method,
-    headers: body !== undefined ? { 'content-type': 'application/json' } : {},
+    // 本文のないDELETE等でも付ける（サーバーは GET/HEAD 以外に application/json を要求する）
+    headers: method === 'GET' || method === 'HEAD' ? {} : { 'content-type': 'application/json' },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const type = res.headers.get('content-type') || '';
