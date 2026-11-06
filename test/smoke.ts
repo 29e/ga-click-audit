@@ -12,6 +12,7 @@ import { resolveConfig, type Whitelist } from '../src/config.js';
 import { filterStorageState, registrableDomain } from '../src/session-filter.js';
 import { checkEvent } from '../src/judge.js';
 import { parseCollect } from '../src/collect.js';
+import { regexTest, RegexTimeoutError } from '../src/safe-regex.js';
 import { csvToRows, rowsToCsv, rowsToWhitelist, whitelistToRows } from '../src/whitelist-rows.js';
 import { contextOptionsFor, DEVICES } from '../src/devices.js';
 import { chromium } from 'playwright';
@@ -246,6 +247,17 @@ try {
     assert.ok(issues.some((i) => i.code === 'invalid_value' && /長すぎ/.test(i.message)));
     const ok = checkEvent({ name: 'e', params: { p: 'aaa' }, userProps: {}, t: 0, sources: ['network'], onOrigin: true, ignored: false }, wl2);
     assert.equal(ok.issues.length, 0);
+    // 100文字以内でも終わらない値は、時間制限で打ち切ってNG（以前は数十文字で数秒〜事実上無限に固まった）
+    const t1 = Date.now();
+    const slow = checkEvent({ name: 'e', params: { p: 'a'.repeat(90) + '!' }, userProps: {}, t: 0, sources: ['network'], onOrigin: true, ignored: false }, wl2);
+    assert.ok(Date.now() - t1 < 2000, `時間制限で打ち切る（${Date.now() - t1}ms）`);
+    assert.ok(slow.issues.some((i) => i.code === 'invalid_value' && /終わりませんでした/.test(i.message)), JSON.stringify(slow.issues));
+  });
+  await test('M6: regexTest は普通のパターンを正しく判定し、時間切れは例外にする', async () => {
+    assert.equal(regexTest('/g/collect$', '/g/collect'), true);
+    assert.equal(regexTest('^item_\\d+$', 'item_x'), false);
+    assert.throws(() => regexTest('^(a+)+$', 'a'.repeat(60) + '!', 50), RegexTimeoutError);
+    assert.throws(() => regexTest('(', 'x'));
   });
   await test('L2: CSV 書き出しは数式で始まるセルに先頭にアポストロフィを付け、読み込みで元に戻る', async () => {
     const rows = [{ event: '=HYPERLINK("http://evil.example/","x")', param: '+cmd', kind: 'required' as const, values: '@SUM(1)' }, { event: "'quoted", param: '-a', kind: 'optional' as const, values: '' }];

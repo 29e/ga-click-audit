@@ -2,6 +2,7 @@ import type { Browser, BrowserContext, Page, Route } from 'playwright';
 import type { AuditConfig } from './config.js';
 import { ENUMERATE_JS, FLUSH_JS, OVERLAY_JS, PAGE_SIZE_JS, UNFLUSH_JS, initScript } from './browser-scripts.js';
 import { parseCollect } from './collect.js';
+import { regexTest } from './safe-regex.js';
 import { contextOptionsFor } from './devices.js';
 
 export interface Box { x: number; y: number; width: number; height: number }
@@ -94,9 +95,10 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
     /** クリック後にメインタブで新しいドキュメントが読み込まれた回数 */
     docEpoch: 0,
   };
-  const matchers = cfg.collect.pathPatterns.map((p) => new RegExp(p));
+  cfg.collect.pathPatterns.forEach((p) => new RegExp(p)); // 読めないパターンはここで止める
+  // パスは監査対象側が決めるので、時間制限つきで当てる（ReDoS対策）。時間切れは「GA4送信ではない」扱い
   const isCollect = (u: string) => {
-    try { return matchers.some((r) => r.test(new URL(u).pathname.slice(0, 2048))); } catch { return false; }
+    try { const path = new URL(u).pathname.slice(0, 2048); return cfg.collect.pathPatterns.some((p) => regexTest(p, path, 50)); } catch { return false; }
   };
   const addHit = (url: string, body: string | null, source: HitSource, origin: boolean) => {
     if (!state.recording) return;
@@ -240,9 +242,11 @@ async function checkLogin(page: Page, cfg: AuditConfig) {
     ? `ログインが切れています（${why}）。設定画面の「ブラウザでログインして保存」をやり直してください`
     : `ログインしていません（${why}）。設定画面の「ブラウザでログインして保存」でログイン状態を保存してください`);
   if (login.loginUrlPattern) {
-    let re: RegExp;
-    try { re = new RegExp(login.loginUrlPattern); } catch { throw new PageLoadError(`「ログイン画面のURL」の正規表現が正しくありません: ${login.loginUrlPattern}`); }
-    if (re.test(page.url().slice(0, 2048))) throw fail(`ログイン画面 ${page.url()} に移動しました`);
+    try { new RegExp(login.loginUrlPattern); } catch { throw new PageLoadError(`「ログイン画面のURL」の正規表現が正しくありません: ${login.loginUrlPattern}`); }
+    // URL は監査対象側（リダイレクト先）が決めるので時間制限つきで当てる（ReDoS対策）
+    let hit: boolean;
+    try { hit = regexTest(login.loginUrlPattern, page.url().slice(0, 2048)); } catch (e: any) { throw new PageLoadError(`「ログイン画面のURL」: ${e.message}`); }
+    if (hit) throw fail(`ログイン画面 ${page.url()} に移動しました`);
   }
   if (login.checkSelector) {
     const ok = await page.locator(login.checkSelector).first().waitFor({ state: 'visible', timeout: 5_000 }).then(() => true, () => false);

@@ -13,6 +13,7 @@ import { launchBrowser } from './browser.js';
 import { contextBaseOptions } from './runner.js';
 import { resolveConfig, type Whitelist } from './config.js';
 import { filterStorageState } from './session-filter.js';
+import { regexTest } from './safe-regex.js';
 import { isDevice, type DeviceChoice } from './devices.js';
 import { diffRuns, type RunResultsFile } from './diff.js';
 import {
@@ -99,9 +100,11 @@ async function startCapture(pr: Project) {
   const { browser } = await launchBrowser(config.browser, !!process.env.GA_AUDIT_CAPTURE_HEADLESS);
   // 毎回まっさらな状態からログインしてもらう
   const ctx = await browser.newContext(contextBaseOptions(config, { withSession: false }));
-  const patterns = config.collect.pathPatterns.map((p) => new RegExp(p));
-  // ログイン操作中のGA4送信も止める（本番データを汚さない）
-  await ctx.route((u) => patterns.some((r) => r.test(u.pathname)), (r) => r.fulfill({ status: 204, body: '' }));
+  const patterns = config.collect.pathPatterns;
+  patterns.forEach((p) => new RegExp(p)); // 読めないパターンはここで止める
+  // ログイン操作中のGA4送信も止める（本番データを汚さない）。パスはサイト側が決めるので時間制限つきで当てる
+  const isCollect = (path: string) => patterns.some((p) => { try { return regexTest(p, path.slice(0, 2048), 50); } catch { return false; } });
+  await ctx.route((u) => isCollect(u.pathname), (r) => r.fulfill({ status: 204, body: '' }));
   const c: Capture = {
     browser, ctx, device: config.device, closed: false,
     // 放置されたら30分で閉じる

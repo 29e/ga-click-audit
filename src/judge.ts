@@ -1,5 +1,6 @@
 import type { Whitelist } from './config.js';
 import type { ObservedEvent, RunResult, Target } from './runner.js';
+import { regexTest } from './safe-regex.js';
 
 export type Level = 'ng' | 'warn' | 'info';
 export type Status = 'ok' | 'warn' | 'ng';
@@ -82,8 +83,18 @@ export function checkEvent(ev: ObservedEvent, wl: Whitelist | null): { check: Ev
       const s = String(value);
       // 正規表現は監査対象が送った値に対して動かすので、GA4のパラメータ値の上限を超えるものは実行せずNGにする（ReDoS対策）
       const tooLong = !Array.isArray(rule) && s.length > MAX_PARAM_VALUE;
-      const valid = tooLong ? false : Array.isArray(rule) ? rule.map(String).includes(s) : new RegExp(rule.pattern).test(s);
-      if (tooLong) {
+      // 100文字以内でも ^(a+)+$ のようなパターンは終わらなくなるので、正規表現は時間制限つきで動かす
+      let regexError: string | undefined;
+      let valid = false;
+      if (!tooLong) {
+        if (Array.isArray(rule)) valid = rule.map(String).includes(s);
+        else { try { valid = regexTest(rule.pattern, s); } catch (e: any) { regexError = e.message; } }
+      }
+      if (regexError) {
+        ok = false;
+        note = regexError;
+        issues.push({ level: 'ng', code: 'invalid_value', event: ev.name, message: `${ev.name}: 「${name}」の値を判定できない（${regexError}）` });
+      } else if (tooLong) {
         ok = false;
         note = `値が長すぎます（${s.length}文字。GA4の上限は${MAX_PARAM_VALUE}文字）`;
         issues.push({ level: 'ng', code: 'invalid_value', event: ev.name, message: `${ev.name}: 「${name}」の値が長すぎる（${s.length}文字。GA4の上限は${MAX_PARAM_VALUE}文字）` });
