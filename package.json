@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit",
     "demo": "tsx demo/run.ts",
     "audit": "tsx src/cli.ts",
-    "test": "tsx test/smoke.ts && tsx test/server.ts"
+    "test": "tsx test/smoke.ts && tsx test/server.ts && tsx test/launcher.ts"
   },
   "keywords": [
     "ga4",
@@ -42,7 +42,7 @@
     "demo"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=20.6"
   },
   "private": true,
   "repository": {

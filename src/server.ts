@@ -323,7 +323,7 @@ const NEED_TOKEN_HTML = `<!doctype html><meta charset="utf-8"><title>GA Click Au
 <body style="font:15px/1.7 -apple-system,'Segoe UI','Hiragino Sans',Meiryo,sans-serif;max-width:560px;margin:80px auto;padding:0 16px;color:#1d2330">
 <h1 style="font-size:20px">管理画面を開くには、起動時に表示されたURLを使ってください</h1>
 <p>このPCの別のプログラムから操作されないよう、管理画面は起動トークンを知っているブラウザだけが使えます。</p>
-<p><code>npm start</code> を実行したターミナルに表示される <code>http://127.0.0.1:…/?token=…</code> のURLを開いてください（一度開けば、このブラウザでは以後そのまま使えます）。</p>
+<p>起動したときの画面（ターミナル。Windows では黒い画面）に表示される <code>http://127.0.0.1:…/?token=…</code> のURLを開いてください（一度開けば、このブラウザでは以後そのまま使えます）。起動ファイルをもう一度ダブルクリックしても開けます。</p>
 </body>`;
 
 function guard(req: IncomingMessage) {

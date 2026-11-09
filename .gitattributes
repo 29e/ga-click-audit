@@ -1,0 +1,4 @@
+# 起動スクリプトの改行コード（Windows の cmd は CRLF、Mac の bash は LF）
+*.bat text eol=crlf
+*.command text eol=lf
+*.sh text eol=lf

@@ -6,7 +6,18 @@
 
 ## はじめかた
 
-必要なもの: [Node.js](https://nodejs.org/ja) 20 以上（LTS版を推奨）と Git。Windows でも Mac でも手順は同じです。
+### ダブルクリックで起動する（コマンドを使わない）
+
+zip をダウンロードして、`start-mac.command`（Mac）または `start-windows.bat`（Windows）をダブルクリックするだけで起動できます。初回の部品のダウンロード、ブラウザの用意、二重起動の防止は起動ファイルがやります。手順書はこちら:
+
+- [Mac の手順書](docs/setup-mac.md)
+- [Windows の手順書](docs/setup-windows.md)
+
+この方法では、データをホームフォルダの `ga-click-audit-data` に保存します（新しい版に入れ替えるときにフォルダごと消せるように。下の「データの保存先」を参照）。
+
+### コマンドで起動する
+
+必要なもの: [Node.js](https://nodejs.org/ja) 20.6 以上（LTS版を推奨）と Git。Windows でも Mac でも手順は同じです。
 
 ```bash
 git clone https://github.com/29e/ga-click-audit.git
@@ -77,7 +88,7 @@ scenarios:
 
 ### データの保存先
 
-設定・ホワイトリスト・実行結果は、このフォルダの `data/`（git管理外）に保存されます。**Basic認証のパスワードと、保存したログイン状態（Cookie）もここに平文で入る**ので、`data/` は共有・コミットしないでください。別の場所に置きたいときは環境変数 `GA_AUDIT_DATA` で指定できます。
+設定・ホワイトリスト・実行結果は、`npm start` ではこのフォルダの `data/`（git管理外）に、起動ファイル（`start-mac.command` / `start-windows.bat`）ではホームフォルダの `ga-click-audit-data` に保存されます。両者は別々なので、`npm start` で使っていたデータを起動ファイルで使うときは、`data/` の中身を `ga-click-audit-data` にコピーしてください。**Basic認証のパスワードと、保存したログイン状態（Cookie）もここに平文で入る**ので、`data/` は共有・コミットしないでください。別の場所に置きたいときは環境変数 `GA_AUDIT_DATA` で指定できます。
 
 **レポート（スクリーンショット・`results.json`・`index.html`）にも、ログイン中の画面・会員ID・Cookie に近い値（`cid`・`user_id`・URLに含まれるトークン等）が入ることがあります。共有・添付する前に中身を確認してください。** `data/` 内のファイルは、Mac・Linux では本人だけが読める権限（0600 / 0700）で作ります（Windows では権限の指定は効かないので、ユーザープロファイル配下に置いてください）。
 
