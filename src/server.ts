@@ -13,7 +13,9 @@ import type { Browser, BrowserContext } from 'playwright';
 import { AuditCancelled, runAuditWith, type Phase } from './audit.js';
 import { launchBrowser } from './browser.js';
 import { contextBaseOptions, snapshot } from './runner.js';
-import { resolveConfig, type Whitelist } from './config.js';
+import { resolveConfig, type AuditConfig, type Whitelist } from './config.js';
+import { CrawlCancelled, crawlSite, resolveCrawlOptions, type CrawlOptions, type CrawlResult } from './crawl.js';
+import { matchesPattern } from './url-patterns.js';
 import { filterStorageState } from './session-filter.js';
 import { regexRisk, regexTest } from './safe-regex.js';
 import { isDevice, type DeviceChoice } from './devices.js';
@@ -22,6 +24,7 @@ import { buildXlsx, xlsxFileName, type XlsxInput } from './export-xlsx.js';
 import {
   ROOT, DATA_DIR, deleteProject, getProject, getRunMeta, listProjects, listRuns, newId, readRunFile, runDir,
   saveProject, saveRunMeta, type Project, type ProjectConfig, type RunMeta,
+  crawlDir, deleteCrawl, getCrawlMeta, getCrawlResult, listCrawls, saveCrawlMeta, saveCrawlResult, type CrawlMeta,
 } from './store.js';
 import { csvToRows, mergeRows, rowsToCsv, rowsToWhitelist, whitelistToRows, type WhitelistRow } from './whitelist-rows.js';
 import { rm } from 'node:fs/promises';
@@ -42,13 +45,15 @@ interface Live { phase: Phase; done: number; total: number; log: string[]; ctrl:
 const live = new Map<string, Live>();
 /** 実行前の確認（対象の一覧づくり）の最中。ブラウザを1つ使うので、監査とは同時にしない */
 let previewing = false;
+/** 監査・対象の確認・巡回のどれかを実行中（ブラウザを使う作業は1つずつ） */
+const busy = () => live.size > 0 || previewing || crawlLive.size > 0;
 
 /**
  * クリックする要素の一覧を、実際にクリックせずに作る（実行前の確認・シナリオを「試す」）。
  * 画面で編集中の設定（未保存）を渡せる。保存済みのログイン状態・パスワードは、設定の保存と同じ規則で引き継ぐ。
  */
 async function previewTargets(project: Project, override?: ProjectConfig) {
-  if (live.size || previewing) throw new HttpError(409, '別の監査（または対象の確認）を実行中です。終わってからやり直してください');
+  if (busy()) throw new HttpError(409, '別の監査（または対象の確認・サイトの巡回）を実行中です。終わってからやり直してください');
   let config;
   try {
     config = resolveConfig(override ? mergeConfig(project.config, override) : project.config);
@@ -79,7 +84,7 @@ async function previewTargets(project: Project, override?: ProjectConfig) {
 }
 
 async function startRun(project: Project, opts: { headed?: boolean; only?: number[]; device?: DeviceChoice }): Promise<RunMeta> {
-  if (live.size || previewing) throw new HttpError(409, '別の監査（または対象の確認）を実行中です。終わるか中止してから実行してください');
+  if (busy()) throw new HttpError(409, '別の監査（または対象の確認・サイトの巡回）を実行中です。終わるか中止してから実行してください');
   if (opts.device !== undefined && !isDevice(opts.device)) throw new HttpError(400, '端末は pc / iphone / android のどれかです');
   // 実行時に端末を選んだらその回だけ切り替える
   const config = resolveConfig({ ...project.config, ...(opts.device ? { device: opts.device } : {}) });
@@ -119,6 +124,139 @@ const withLive = (m: RunMeta) => {
   const l = live.get(m.id);
   return l ? { ...m, progress: { phase: l.phase, done: l.done, total: l.total }, log: l.log.slice(-200) } : m;
 };
+
+// ---------------- サイトの巡回（監査すべきURLパターンの洗い出し） ----------------
+
+interface CrawlLive { done: number; total: number; discovered: number; log: string[]; ctrl: AbortController }
+const crawlLive = new Map<string, CrawlLive>();
+
+/**
+ * 設定を引き継いで巡回するときの設定。Basic認証のパスワードは、認証の送信先が開始URLと同じオリジンのときだけ使う
+ * （保存済みのパスワードを別のホストへ送らない）
+ */
+function configForUrl(base: Project | null, url: string): { config: AuditConfig; droppedAuth: boolean } {
+  let config: AuditConfig;
+  try { config = resolveConfig(base ? { ...base.config, url } : { url }); } catch (e: any) { throw new HttpError(400, e.message); }
+  let droppedAuth = false;
+  const basic = base?.config.auth?.basic;
+  if (basic) {
+    const dest = (() => { try { return new URL(basic.origin || base!.config.url || '').origin; } catch { return null; } })();
+    if (dest !== new URL(url).origin) { config.auth = undefined; droppedAuth = true; }
+  }
+  config.storageState = base?.session?.storageState;
+  return { config, droppedAuth };
+}
+
+async function startCrawl(b: { url?: string; projectId?: string; options?: Partial<CrawlOptions> }): Promise<CrawlMeta> {
+  if (busy()) throw new HttpError(409, '別の監査（または対象の確認・サイトの巡回）を実行中です。終わるか中止してから実行してください');
+  const base = b.projectId ? await getProject(b.projectId) : null;
+  if (b.projectId && !base) throw new HttpError(404, '引き継ぐ設定が見つかりません');
+  const url = String(b.url ?? '').trim() || base?.config.url || '';
+  if (!url) throw new HttpError(400, '開始URLを入れてください');
+  const { config, droppedAuth } = configForUrl(base, url);
+  let options: CrawlOptions;
+  try { options = resolveCrawlOptions(b.options ?? {}); } catch (e: any) { throw new HttpError(400, e.message); }
+  const meta: CrawlMeta = {
+    id: newId(), url: config.url, projectId: base?.id, projectName: base?.name, startedAt: new Date().toISOString(),
+    status: 'running', options, device: config.device,
+  };
+  await saveCrawlMeta(meta);
+  const l: CrawlLive = { done: 0, total: options.maxPages, discovered: 0, log: [], ctrl: new AbortController() };
+  crawlLive.set(meta.id, l);
+  const log = (m: string) => { l.log.push(`${new Date().toLocaleTimeString('ja-JP')} ${m}`); if (l.log.length > 500) l.log.shift(); };
+  if (droppedAuth) log('Basic認証の送信先が開始URLと違うので、認証情報は使いません');
+  (async () => {
+    let browser: Browser | undefined;
+    try {
+      const launched = await launchBrowser(config.browser, true);
+      browser = launched.browser;
+      log(`ブラウザ: ${launched.label}`);
+      const result = await crawlSite(browser, config, options, {
+        log, signal: l.ctrl.signal,
+        onProgress: (p) => { l.done = p.visited; l.total = p.total; l.discovered = p.discovered; },
+      });
+      await saveCrawlResult(meta.id, result);
+      meta.status = 'done';
+      meta.summary = { patterns: result.patterns.length, discovered: result.stats.discovered, visited: result.stats.visited, stoppedBy: result.stoppedBy };
+      log(`完了: パターン ${result.patterns.length} 件（見つけたURL ${result.stats.discovered} 件・開いたページ ${result.stats.visited} 件）`);
+    } catch (e: any) {
+      meta.status = e instanceof CrawlCancelled ? 'cancelled' : 'error';
+      meta.error = String(e?.message ?? e).split('\n')[0];
+      log(meta.status === 'cancelled' ? '中止しました' : `エラー: ${meta.error}`);
+    } finally {
+      await browser?.close().catch(() => {});
+      meta.finishedAt = new Date().toISOString();
+      await saveCrawlMeta(meta).catch(() => {});
+      await writeFile(path.join(crawlDir(meta.id), 'log.txt'), l.log.join('\n')).catch(() => {});
+      crawlLive.delete(meta.id);
+    }
+  })();
+  return meta;
+}
+
+const withCrawlLive = (m: CrawlMeta) => {
+  const l = crawlLive.get(m.id);
+  return l ? { ...m, progress: { done: l.done, total: l.total, discovered: l.discovered }, log: l.log.slice(-200) } : m;
+};
+
+/** パターンごとに、すでにそのパターンを監査している設定を添える（まだ設定の無いパターン＝監査の抜け） */
+async function withCoverage(r: CrawlResult) {
+  const projects = await listProjects();
+  return {
+    ...r,
+    pages: undefined,
+    patterns: r.patterns.map((p) => ({
+      ...p,
+      projects: projects.filter((pr) => pr.config.url && matchesPattern(p, pr.config.url, r.options)).map((pr) => ({ id: pr.id, name: pr.name })),
+    })),
+  };
+}
+
+/** 選んだパターンの代表のURLで、監査の設定を作る（引き継ぐ設定があれば、その設定・ホワイトリスト・ログイン状態を写す） */
+async function projectsFromCrawl(meta: CrawlMeta, r: CrawlResult, picked: string[]) {
+  if (!Array.isArray(picked) || !picked.length) throw new HttpError(400, 'パターンを選んでください');
+  if (picked.length > 100) throw new HttpError(400, '一度に作れる設定は100件までです');
+  const base = meta.projectId ? await getProject(meta.projectId) : null;
+  const host = (() => { try { return new URL(r.startUrl).host; } catch { return ''; } })();
+  const created: { id: string; name: string; url: string }[] = [];
+  const notes: string[] = [];
+  for (const key of picked) {
+    const pat = r.patterns.find((p) => p.pattern === key);
+    if (!pat) throw new HttpError(400, `パターンが見つかりません: ${key}`);
+    const now = new Date().toISOString();
+    const config: ProjectConfig = base ? structuredClone(base.config) : {};
+    config.url = pat.representative;
+    const basic = config.auth?.basic;
+    if (basic && base) {
+      const dest = (() => { try { return new URL(basic.origin || base.config.url || '').origin; } catch { return null; } })();
+      if (dest !== new URL(pat.representative).origin) { config.auth = undefined; notes.push(`${pat.pattern}: 認証の送信先が違うので、Basic認証は引き継ぎませんでした`); }
+    }
+    try { resolveConfig(config); } catch (e: any) { throw new HttpError(400, `${pat.pattern}: ${e.message}`); }
+    const pr: Project = {
+      id: newId(),
+      // 元の設定の名前はページ固有のことが多いので、ホスト＋パターンにする（本番・ステージングの区別もつく）
+      name: `${host}${pat.pattern}`.slice(0, 120),
+      config,
+      whitelist: base?.whitelist ? structuredClone(base.whitelist) : null,
+      ...(base?.session ? { session: structuredClone(base.session) } : {}),
+      createdAt: now, updatedAt: now,
+    };
+    await saveProject(pr);
+    created.push({ id: pr.id, name: pr.name, url: pat.representative });
+  }
+  return { created, notes };
+}
+
+const CSV_FORMULA = /^[=+\-@\t\r]/;
+function toCsv(rows: (string | number | boolean | undefined | null)[][]): string {
+  // Excel で数式として評価されないよう先頭に ' を付け、文字化けしないよう BOM を付ける
+  const esc = (raw: unknown) => {
+    const s = raw === undefined || raw === null ? '' : String(raw);
+    const v = CSV_FORMULA.test(s) ? `'${s}` : s;
+    return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+  };
+  return '﻿' + rows.map((l) => l.map(esc).join(',')).join('\r\n') + '\r\n';
+}
 
 // ---------------- ログイン状態の保存（画面付きブラウザで本人がログイン） ----------------
 
@@ -410,13 +548,59 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     return send(res, 200, html, 'text/html; charset=utf-8', { 'content-security-policy': REPORT_CSP });
   }
 
+  if ((mm = p.match(/^\/crawls\/([a-f0-9]+)\/(patterns|pages)\.csv$/))) {
+    const meta = await getCrawlMeta(mm[1]);
+    const r = meta && meta.status === 'done' ? await getCrawlResult(meta.id) : null;
+    if (!meta || !r) throw new HttpError(404, '完了した巡回ではありません');
+    const csv = mm[2] === 'patterns'
+      ? toCsv([['パターン', '見つけたページ数', '開いたページ数', '代表のURL', 'ページの題名', 'クリック対象の数', '作りのばらつき', '例'],
+        ...r.patterns.map((x) => [x.pattern, x.pages, x.visited, x.representative, x.title, x.targets, x.mixed ? 'あり' : '', x.samples.join(' ')])])
+      : toCsv([['URL', 'パターン', '深さ', '見つけた場所', '開いた', 'HTTP', '題名', 'クリック対象の数', 'エラー', '転送先'],
+        ...r.pages.map((x) => [x.url, x.pattern, x.depth, { start: '開始', link: 'リンク', sitemap: 'サイトマップ' }[x.from], x.visited ? '済' : '', x.status, x.title, x.targets, x.error, x.redirectedTo])]);
+    const name = `crawl-${new URL(r.startUrl).host}-${meta.startedAt.slice(0, 10)}-${mm[2]}.csv`;
+    return send(res, 200, csv, 'text/csv; charset=utf-8', { 'content-disposition': `attachment; filename="${name.replace(/[^\w.-]/g, '_')}"` });
+  }
+
   // ---- API ----
   if (p === '/api/status' && m === 'GET') {
     const id = [...live.keys()][0];
     const meta = id ? await getRunMeta(id) : null;
-    return send(res, 200, { dataDir: DATA_DIR, running: meta ? withLive(meta) : null, platform: process.platform });
+    const cid = [...crawlLive.keys()][0];
+    const cmeta = cid ? await getCrawlMeta(cid) : null;
+    return send(res, 200, { dataDir: DATA_DIR, running: meta ? withLive(meta) : null, crawling: cmeta ? withCrawlLive(cmeta) : null, platform: process.platform });
   }
 
+  if (p === '/api/crawls' && m === 'GET') return send(res, 200, (await listCrawls()).map(withCrawlLive));
+  if (p === '/api/crawls' && m === 'POST') {
+    const b = await body<{ url?: string; projectId?: string; options?: Partial<CrawlOptions> }>(req);
+    return send(res, 201, await startCrawl(b));
+  }
+  if ((mm = p.match(/^\/api\/crawls\/([a-f0-9]+)$/))) {
+    const meta = await getCrawlMeta(mm[1]);
+    if (!meta) throw new HttpError(404, '巡回の履歴が見つかりません');
+    if (m === 'GET') {
+      let log: string[] | undefined;
+      if (!crawlLive.has(meta.id)) log = (await readFile(path.join(crawlDir(meta.id), 'log.txt'), 'utf8').catch(() => '')).split('\n').filter(Boolean);
+      const r = meta.status === 'done' ? await getCrawlResult(meta.id) : null;
+      return send(res, 200, { ...withCrawlLive(meta), ...(log ? { log } : {}), result: r ? await withCoverage(r) : null });
+    }
+    if (m === 'DELETE') {
+      if (crawlLive.has(meta.id)) throw new HttpError(409, '巡回中は削除できません。先に中止してください');
+      await deleteCrawl(meta.id);
+      return send(res, 200, { ok: true });
+    }
+  }
+  if ((mm = p.match(/^\/api\/crawls\/([a-f0-9]+)\/cancel$/)) && m === 'POST') {
+    crawlLive.get(mm[1])?.ctrl.abort();
+    return send(res, 200, { ok: true });
+  }
+  if ((mm = p.match(/^\/api\/crawls\/([a-f0-9]+)\/projects$/)) && m === 'POST') {
+    const meta = await getCrawlMeta(mm[1]);
+    const r = meta && meta.status === 'done' ? await getCrawlResult(meta.id) : null;
+    if (!meta || !r) throw new HttpError(404, '完了した巡回ではありません');
+    const b = await body<{ patterns: string[] }>(req);
+    return send(res, 201, await projectsFromCrawl(meta, r, b.patterns));
+  }
   if (p === '/api/projects' && m === 'GET') {
     const [projects, runs] = await Promise.all([listProjects(), listRuns()]);
     return send(res, 200, projects.map((pr) => {
@@ -572,6 +756,14 @@ async function recoverStaleRuns() {
       r.error = '管理画面のサーバーが途中で終了したため中断されました';
       r.finishedAt = r.finishedAt ?? new Date().toISOString();
       await saveRunMeta(r);
+    }
+  }
+  for (const c of await listCrawls()) {
+    if (c.status === 'running') {
+      c.status = 'error';
+      c.error = '管理画面のサーバーが途中で終了したため中断されました';
+      c.finishedAt = c.finishedAt ?? new Date().toISOString();
+      await saveCrawlMeta(c);
     }
   }
 }

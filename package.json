@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "demo": "tsx demo/run.ts",
     "audit": "tsx src/cli.ts",
-    "test": "tsx test/smoke.ts && tsx test/server.ts && tsx test/launcher.ts"
+    "test": "tsx test/smoke.ts && tsx test/crawl.ts && tsx test/server.ts && tsx test/launcher.ts",
+    "crawl": "tsx src/crawl-cli.ts"
   },
   "keywords": [
     "ga4",

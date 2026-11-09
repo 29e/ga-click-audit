@@ -198,6 +198,58 @@ try {
     const g = await (await fetch(`${B}/api/projects/${q.id}/whitelist`)).json();
     assert.deepEqual(g.rows, []);
   });
+  await test('巡回: デモサイトを巡回してパターンを出し、選んだパターンから設定を作る（認証は送信先が同じときだけ写す）', async () => {
+    const base = await (await fetch(`${B}/api/projects`, { method: 'POST', headers: json, body: JSON.stringify({
+      name: '巡回の元', config: { url: `${B}/demo-site/index.html`, auth: { basic: { username: 'u', password: 'secret-pass' } } },
+    }) })).json();
+    const start = await fetch(`${B}/api/crawls`, { method: 'POST', headers: json, body: JSON.stringify({ projectId: base.id, options: { maxPages: 10, delayMs: 0, sitemap: false, ignoreQuery: true } }) });
+    assert.equal(start.status, 201);
+    const c0 = await start.json();
+    // 巡回中は監査を始められない（ブラウザを使う作業は1つずつ）
+    const busy = await fetch(`${B}/api/projects/${base.id}/runs`, { method: 'POST', headers: json, body: '{}' });
+    assert.equal(busy.status, 409);
+    let c: any;
+    for (let i = 0; i < 240; i++) {
+      c = await (await fetch(`${B}/api/crawls/${c0.id}`)).json();
+      if (c.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert.equal(c.status, 'done', c.error);
+    const pats = c.result.patterns.map((p: any) => p.pattern);
+    assert.ok(pats.includes('/demo-site/index.html') && pats.includes('/demo-site/next.html'), pats.join(' '));
+    // 元の設定のURLは index.html なので、そのパターンは「設定あり」
+    assert.ok(c.result.patterns.find((p: any) => p.pattern === '/demo-site/index.html').projects.some((p: any) => p.id === base.id));
+    assert.equal(c.result.pages, undefined); // 画面には全URLを送らない（CSVで出す）
+    const csv = await (await fetch(`${B}/crawls/${c0.id}/pages.csv`)).text();
+    assert.match(csv, /next\.html/);
+    const made = await fetch(`${B}/api/crawls/${c0.id}/projects`, { method: 'POST', headers: json, body: JSON.stringify({ patterns: ['/demo-site/next.html'] }) });
+    assert.equal(made.status, 201);
+    const { created } = await made.json();
+    assert.equal(created.length, 1);
+    const raw = JSON.parse(await readFile(path.join(data, 'projects', `${created[0].id}.json`), 'utf8'));
+    assert.match(raw.config.url, /\/demo-site\/next\.html/);
+    assert.equal(raw.config.auth.basic.password, 'secret-pass'); // 同じオリジンなので引き継ぐ
+    assert.equal((await fetch(`${B}/api/crawls/${c0.id}/projects`, { method: 'POST', headers: json, body: JSON.stringify({ patterns: ['/nope'] }) })).status, 400);
+    const after = await (await fetch(`${B}/api/crawls/${c0.id}`)).json();
+    assert.ok(after.result.patterns.find((p: any) => p.pattern === '/demo-site/next.html').projects.length >= 1);
+    assert.equal((await fetch(`${B}/api/crawls`, { method: 'POST', headers: json, body: JSON.stringify({ url: 'ftp://x', options: {} }) })).status, 400);
+    assert.equal((await fetch(`${B}/api/crawls`, { method: 'POST', headers: json, body: JSON.stringify({ url: `${B}/`, options: { maxPages: 99999 } }) })).status, 400);
+    assert.equal((await fetch(`${B}/api/crawls/${c0.id}`, { method: 'DELETE', headers: json })).status, 200);
+  });
+  await test('巡回: 別のオリジンを巡回するときは、保存済みのBasic認証を使わない', async () => {
+    const base = await (await fetch(`${B}/api/projects`, { method: 'POST', headers: json, body: JSON.stringify({
+      name: '別オリジン', config: { url: `${B}/demo-site/index.html`, auth: { basic: { username: 'u', password: 'p' } } },
+    }) })).json();
+    const other = `http://localhost:${PORT}/demo-site/index.html`;
+    const c0 = await (await fetch(`${B}/api/crawls`, { method: 'POST', headers: json, body: JSON.stringify({ projectId: base.id, url: other, options: { maxPages: 1, delayMs: 0, sitemap: false } }) })).json();
+    let c: any;
+    for (let i = 0; i < 120; i++) {
+      c = await (await fetch(`${B}/api/crawls/${c0.id}`)).json();
+      if (c.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert.ok(c.log.some((l: string) => l.includes('認証情報は使いません')), c.log.join('\n'));
+  });
   await test('L2: CSV 書き出しは数式セルを無害化する', async () => {
     const r = await fetch(`${B}/api/whitelist/csv-export`, { method: 'POST', headers: json, body: JSON.stringify({ rows: [{ event: '=1+1', param: '@x', kind: 'required', values: '' }] }) });
     const t = await r.text();

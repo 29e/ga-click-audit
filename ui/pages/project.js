@@ -16,7 +16,9 @@ export async function projectPage(root, id, tab) {
           h('h1', {}, p.name),
           h('div', { class: 'sub' }, h('a', { href: p.config.url, target: '_blank', rel: 'noopener' }, p.config.url, ' ', icon('external'))),
           projectTags(p)),
-        h('div', { class: 'head-actions' }, tab !== 'overview' ? runButton(p, { disabled: !!state.running, onStarted: () => { location.hash = `#/p/${p.id}`; } }) : null)),
+        h('div', { class: 'head-actions' },
+          h('a', { class: 'btn', href: `#/crawl/from/${p.id}`, title: 'このサイトを巡回して、監査の設定が無いページの種類を洗い出す' }, icon('search'), 'このサイトを巡回'),
+          tab !== 'overview' ? runButton(p, { disabled: !!state.running, onStarted: () => { location.hash = `#/p/${p.id}`; } }) : null)),
       h('nav', { class: 'tabs' }, tabs.map(([k, l, ic]) => h('a', { href: `#/p/${p.id}/${k}`, class: tab === k ? 'on' : '' }, icon(ic), l)))]
     : [crumbs({ label: '新しい設定' }), h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, '新しい設定'), h('div', { class: 'sub' }, '対象ページを登録します。作成したあとで、ログイン状態の保存やホワイトリストの設定ができます')))];
   const body = h('div');

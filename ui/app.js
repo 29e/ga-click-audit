@@ -3,6 +3,7 @@ import { h, icon, api, state, refreshProjects, runCleanups, isDirty, confirmDial
 import { homePage } from './pages/home.js';
 import { projectPage } from './pages/project.js';
 import { runPage } from './pages/run.js';
+import { crawlListPage, crawlPage } from './pages/crawl.js';
 
 const $app = document.getElementById('app');
 const $side = document.getElementById('sidebar');
@@ -17,7 +18,8 @@ function renderSidebar() {
   $side.replaceChildren(
     h('a', { href: '#/', class: 'side-brand' }, h('span', { class: 'logo' }, icon('spark')), 'GA Click Audit'),
     h('div', { class: 'side-section' },
-      link('#/', icon('home'), 'ホーム', hash === '#/' || hash === '#' || hash === '')),
+      link('#/', icon('home'), 'ホーム', hash === '#/' || hash === '#' || hash === ''),
+      link('#/crawl', state.crawling ? icon('refresh', 'spin') : icon('search'), 'サイトを巡回', hash.startsWith('#/crawl'))),
     h('div', { class: 'side-section' },
       h('div', { class: 'side-label' }, '監査の設定'),
       state.projects.length ? state.projects.map((p) => {
@@ -31,6 +33,16 @@ function renderSidebar() {
 
 // ---------- 実行中バナー（どのページにいても見える） ----------
 function renderBanner() {
+  const c = state.crawling;
+  if (c && !location.hash.startsWith(`#/crawl/${c.id}`)) {
+    const pr = c.progress || { done: 0, total: 0, discovered: 0 };
+    $banner.replaceChildren(h('div', { class: 'banner' },
+      icon('refresh', 'spin'),
+      h('span', {}, h('b', {}, c.url), ` を巡回中 ・ ${pr.done}/${pr.total} ページ ・ 見つけたURL ${pr.discovered}件`),
+      h('div', { class: 'bar' }, h('div', { style: `width:${pr.total ? Math.round((pr.done / pr.total) * 100) : 5}%` })),
+      h('a', { href: `#/crawl/${c.id}` }, '進み具合を見る')));
+    return;
+  }
   const r = state.running;
   const onThatPage = r && (location.hash.startsWith(`#/p/${r.projectId}`) && !location.hash.includes('/settings') && !location.hash.includes('/whitelist'));
   if (!r || onThatPage) { $banner.replaceChildren(); return; }
@@ -50,6 +62,7 @@ async function pollStatus() {
     const s = await api('GET', '/api/status');
     const was = lastRunningId;
     state.running = s.running;
+    state.crawling = s.crawling;
     lastRunningId = s.running ? s.running.id : null;
     if (was !== lastRunningId && lastRunningId) await refreshProjects(); // 実行が始まったら各画面を描き直す
     if (was && !lastRunningId) {
@@ -85,6 +98,8 @@ async function route() {
     else if (parts[0] === 'new') await projectPage($app, null, 'settings');
     else if (parts[0] === 'p') { state.currentProjectId = parts[1]; await projectPage($app, parts[1], parts[2] || 'overview'); }
     else if (parts[0] === 'run') await runPage($app, parts[1], parts[2] || 'report');
+    else if (parts[0] === 'crawl' && (!parts[1] || parts[1] === 'from')) await crawlListPage($app, parts[2]);
+    else if (parts[0] === 'crawl') await crawlPage($app, parts[1]);
     else $app.replaceChildren(notFound());
   } catch (e) {
     $app.replaceChildren(h('div', { class: 'error-box' }, icon('alert'), h('div', {}, e.message, h('div', {}, h('a', { href: '#/' }, 'ホームに戻る')))));

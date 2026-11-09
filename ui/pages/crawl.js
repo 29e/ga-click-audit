@@ -1,0 +1,289 @@
+// サイトの巡回: リンクをたどってページを集め、監査すべきURLパターン（同じ作りのページのまとまり）を洗い出す
+import { h, icon, api, toast, confirmDialog, every, onLeave, field, setFieldError, refreshProjects, runStatusChip, fmtDate, fmtDur, fmtSec, DEVICE } from '../lib.js';
+import { crumbs } from './common.js';
+
+const lines = (s) => s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+
+// ---------------- 巡回を始める（と履歴） ----------------
+
+export async function crawlListPage(root, fromProjectId) {
+  const [crawls, projects] = await Promise.all([api('GET', '/api/crawls'), refreshProjects()]);
+  const num = (v, min, max, step = 1) => h('input', { type: 'number', value: v, min, max, step });
+  const f = {
+    project: h('select', {}, h('option', { value: '' }, '引き継がない（URLだけで巡回）'),
+      projects.map((p) => h('option', { value: p.id, selected: p.id === fromProjectId ? 'selected' : null }, `${p.name}（${p.config.url}）`))),
+    url: h('input', { type: 'url', placeholder: 'https://example.com/' }),
+    maxPages: num(100, 1, 2000),
+    maxDepth: num(5, 0, 20),
+    samples: num(3, 1, 20),
+    minVariants: num(5, 2, 100),
+    include: h('textarea', { placeholder: '^/news/\n^/products/' }),
+    exclude: h('textarea', { placeholder: '^/search\n^/api/' }),
+    sitemap: h('input', { type: 'checkbox', checked: true }),
+    ignoreQuery: h('input', { type: 'checkbox' }),
+    concurrency: num(2, 1, 6),
+    delay: num(300, 0, 10000, 100),
+  };
+  const projOf = (id) => projects.find((p) => p.id === id);
+  let lastAutoUrl = '';
+  const syncProject = () => {
+    const p = projOf(f.project.value);
+    // URLが空か、前に自動で入れたURLのままなら、引き継ぐ設定のURLに入れ替える
+    if (p && (!f.url.value.trim() || f.url.value.trim() === lastAutoUrl)) { f.url.value = p.config.url; lastAutoUrl = p.config.url; }
+    inherit.replaceChildren(...(p ? [icon('key'), h('div', {},
+      h('b', {}, `「${p.name}」から引き継ぎます: `),
+      `端末（${DEVICE[p.config.device || 'pc']}）`,
+      p.config.auth && p.config.auth.basic ? '・Basic認証' : '',
+      p.session ? '・保存したログイン状態' : '',
+      p.config.network && p.config.network.allowHosts && p.config.network.allowHosts.length ? '・通信を許可するホスト' : '',
+      '・クリック対象のセレクタ。ログインが必要なページも、ログイン状態を保存した設定から巡回すると集められます')] : []));
+    inherit.style.display = p ? '' : 'none';
+  };
+  const inherit = h('div', { class: 'info', style: 'display:none;margin-bottom:12px' });
+  f.project.addEventListener('change', syncProject);
+
+  const validRe = (s) => { try { new RegExp(s); return true; } catch { return false; } };
+  const validate = () => {
+    let ok = true;
+    const err = (input, msg) => { setFieldError(input, msg); if (msg) ok = false; };
+    const u = f.url.value.trim();
+    err(f.url, !u ? '開始URLを入れてください' : !/^https?:\/\/[^/\s]+/.test(u) ? 'http:// か https:// で始まるURLを入れてください' : '');
+    for (const t of [f.include, f.exclude]) {
+      const bad = lines(t.value).find((s) => !validRe(s));
+      err(t, bad ? `正規表現として読めません: ${bad}` : '');
+    }
+    return ok;
+  };
+
+  const startBtn = h('button', { class: 'btn primary lg' }, icon('search'), '巡回を始める');
+  startBtn.addEventListener('click', async () => {
+    if (!validate()) { toast('入力を確かめてください', 'error'); return; }
+    startBtn.disabled = true;
+    try {
+      const m = await api('POST', '/api/crawls', {
+        url: f.url.value.trim(),
+        projectId: f.project.value || undefined,
+        options: {
+          maxPages: Number(f.maxPages.value), maxDepth: Number(f.maxDepth.value), samplesPerPattern: Number(f.samples.value),
+          minVariants: Number(f.minVariants.value), include: lines(f.include.value), exclude: lines(f.exclude.value),
+          sitemap: f.sitemap.checked, ignoreQuery: f.ignoreQuery.checked, concurrency: Number(f.concurrency.value), delayMs: Number(f.delay.value),
+        },
+      });
+      toast('巡回を始めました');
+      location.hash = `#/crawl/${m.id}`;
+    } catch (e) { toast(e.message, 'error'); startBtn.disabled = false; }
+  });
+
+  const history = crawls.length ? h('div', { class: 'card' },
+    h('div', { class: 'card-head' }, h('div', {}, h('h2', {}, 'これまでの巡回'))),
+    h('div', { class: 'card-body flush table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, ['日時', '開始URL', '引き継いだ設定', '状態', h('span', { class: 'num' }, 'パターン'), ''].map((t) => h('th', {}, t)))),
+      h('tbody', {}, crawls.map((c) => h('tr', {},
+        h('td', { class: 'nowrap' }, fmtDate(c.startedAt)),
+        h('td', {}, h('code', {}, c.url)),
+        h('td', {}, c.projectName || h('span', { class: 'muted' }, '—')),
+        h('td', {}, runStatusChip(c.status)),
+        h('td', { class: 'num' }, c.summary ? c.summary.patterns : '—'),
+        h('td', { class: 'actions nowrap' },
+          h('a', { class: 'btn sm', href: `#/crawl/${c.id}` }, c.status === 'running' ? '進み具合' : '結果を見る'),
+          c.status === 'running' ? null : h('button', { class: 'btn sm ghost', title: '削除', 'aria-label': '削除', onclick: async () => {
+            if (!(await confirmDialog({ title: 'この巡回の結果を削除しますか？', body: c.url, ok: '削除する', danger: true }))) return;
+            try { await api('DELETE', `/api/crawls/${c.id}`); toast('削除しました'); window.dispatchEvent(new HashChangeEvent('hashchange')); } catch (e) { toast(e.message, 'error'); }
+          } }, icon('trash'))))))))) : null;
+
+  root.replaceChildren(
+    crumbs({ label: 'サイトを巡回' }),
+    h('div', { class: 'page-head' }, h('div', {},
+      h('h1', {}, 'サイトを巡回'),
+      h('div', { class: 'sub' }, 'リンクとサイトマップをたどってページを集め、同じ作りのページを1つのパターンにまとめます。パターンごとに代表のページを1つ監査すれば、サイト全体の抜けを減らせます'))),
+    h('div', { class: 'card' },
+      h('div', { class: 'card-body' },
+        field('設定を引き継ぐ', f.project, 'Basic認証・ログイン状態・端末を、既存の監査の設定から使います', { badge: '任意' }),
+        inherit,
+        field('開始URL', f.url, 'このURLと同じホストのページだけをたどります'),
+        h('div', { class: 'grid-2' },
+          field('開くページ数の上限', f.maxPages, '大きなサイトでも、同じ形のページは数件だけ開くので、100〜300で足りることが多いです'),
+          field('リンクの深さの上限', f.maxDepth, '開始URLから何回リンクをたどるか'),
+          field('1パターンあたり開くページ数', f.samples, '/news/123 のような同じ形のページを、何件まで開いて確かめるか'),
+          field('まとめる兄弟の数', f.minVariants, '同じ階層に、同じ形で作りも似たページがこの数以上あれば * にまとめます（例: /blog/hello, /blog/world … → /blog/*）')),
+        h('div', { class: 'grid-2' },
+          field('対象にするパス', f.include, '1行に1つ、正規表現。空なら全部。例: ^/news/', { badge: '任意' }),
+          field('対象から外すパス', f.exclude, '1行に1つ、正規表現。例: ^/search', { badge: '任意' })),
+        h('div', { class: 'grid-2' },
+          h('label', { class: 'check' }, f.sitemap, h('span', {}, 'サイトマップも使う', h('div', { class: 'small muted' }, 'robots.txt と /sitemap.xml に載ったURLも数えます（リンクの無いページも見つかる）'))),
+          h('label', { class: 'check' }, f.ignoreQuery, h('span', {}, 'クエリ（?以降）を無視する', h('div', { class: 'small muted' }, '?page=2 や ?id=1 で中身が変わらないサイト向け。オフなら ?キー の組み合わせごとに別のパターン')))),
+        h('details', { style: 'margin-top:12px' }, h('summary', { class: 'small muted', style: 'cursor:pointer' }, '詳細'),
+          h('div', { class: 'grid-2', style: 'margin-top:8px' },
+            field('同時に開くページ数', f.concurrency, '増やすと速くなるが、対象サイトへの負荷も増える'),
+            field('ページごとの間隔 (ms)', f.delay, '対象サイトへの負荷を抑える'))),
+        h('div', { class: 'info', style: 'margin-top:12px' }, icon('shield'), h('div', {},
+          '巡回中は GA4 への送信・GTM・広告を読み込まず（ページビューや広告表示を発生させない）、GET 以外の通信も止めます。',
+          'ログアウト・退会・削除・購入らしいURLは開きません。クリックはしません。')),
+        h('div', { class: 'row', style: 'margin-top:16px;justify-content:flex-end' }, startBtn))),
+    history);
+  syncProject();
+  root.addEventListener('input', validate);
+}
+
+// ---------------- 巡回の進み具合と結果 ----------------
+
+export async function crawlPage(root, id) {
+  let c = await api('GET', `/api/crawls/${id}`);
+  const view = h('div');
+  root.replaceChildren(view);
+  // replaceChildren に null を渡すと「null」という文字が入ってしまうので、取り除く
+  const draw = () => view.replaceChildren(...(c.status === 'running' ? running() : c.status === 'done' ? done() : failed()).filter(Boolean));
+
+  const head = (extra) => [
+    crumbs({ label: 'サイトを巡回', href: '#/crawl' }, { label: fmtDate(c.startedAt) }),
+    h('div', { class: 'page-head' },
+      h('div', { style: 'min-width:0' },
+        h('h1', {}, '巡回の結果'),
+        h('div', { class: 'sub' }, h('code', {}, c.url), ' ・ ', fmtDate(c.startedAt, true), c.finishedAt ? ` ・ 所要 ${fmtDur(c.startedAt, c.finishedAt)}` : ''),
+        h('div', { class: 'tags' },
+          h('span', { class: 'tag' }, DEVICE[c.device || 'pc']),
+          c.projectName ? h('span', { class: 'tag' }, icon('key'), `「${c.projectName}」から引き継ぎ`) : null,
+          runStatusChip(c.status))),
+      h('div', { class: 'head-actions' }, extra, h('a', { class: 'btn', href: '#/crawl' }, icon('chevron', 'flip'), '巡回の一覧')))];
+
+  const logBox = () => {
+    const log = h('pre', { class: 'log' }, (c.log || []).join('\n'));
+    setTimeout(() => { log.scrollTop = log.scrollHeight; });
+    return log;
+  };
+
+  function running() {
+    const pr = c.progress || { done: 0, total: c.options.maxPages, discovered: 0 };
+    const pct = pr.total ? Math.round((pr.done / pr.total) * 100) : 0;
+    return [...head(null), h('div', { class: 'card live' },
+      h('div', { class: 'card-head' },
+        h('div', {}, h('h2', { class: 'row' }, icon('refresh', 'spin'), '巡回中'), h('div', { class: 'desc' }, `経過 ${fmtSec((Date.now() - new Date(c.startedAt)) / 1000)} ・ 見つけたURL ${pr.discovered}件`)),
+        h('button', { class: 'btn danger', onclick: async () => {
+          if (!(await confirmDialog({ title: '巡回を中止しますか？', body: '途中までの結果は残りません。', ok: '中止する', danger: true }))) return;
+          await api('POST', `/api/crawls/${c.id}/cancel`, {});
+          toast('中止を指示しました');
+        } }, icon('stop'), '中止')),
+      h('div', { class: 'card-body' },
+        h('div', { class: 'spread small', style: 'margin-bottom:6px' }, h('span', {}, `${pr.done} / ${pr.total} ページを開きました（上限まで開かずに終わることもあります）`), h('b', {}, `${pct}%`)),
+        h('div', { class: 'progress' }, h('div', { style: `width:${pct}%` })),
+        h('details', { style: 'margin-top:12px', open: '' }, h('summary', { class: 'small muted', style: 'cursor:pointer' }, 'ログ'), logBox())))];
+  }
+
+  function failed() {
+    return [...head(null), h('div', { class: 'card' }, h('div', { class: 'card-body' },
+      c.error ? h('div', { class: 'error-box', style: 'margin-bottom:12px' }, icon('alert'), c.error) : h('div', { class: 'info', style: 'margin-bottom:12px' }, icon('alert'), '中止しました'),
+      h('pre', { class: 'log tall' }, (c.log || []).join('\n') || 'ログはありません')))];
+  }
+
+  function done() {
+    const r = c.result;
+    const pats = r.patterns;
+    const uncovered = pats.filter((p) => !p.projects.length);
+    // 既定で選ぶのは、まだ監査の設定が無いパターン
+    const picked = new Set(uncovered.map((p) => p.pattern));
+    let onlyUncovered = false;
+    const csv = h('div', { class: 'menu' });
+    const closeMenu = (e) => { if (!csv.contains(e.target)) csv.classList.remove('open'); };
+    document.addEventListener('click', closeMenu);
+    onLeave(() => document.removeEventListener('click', closeMenu));
+    csv.append(
+      h('button', { class: 'btn', onclick: (e) => { e.preventDefault(); csv.classList.toggle('open'); } }, icon('download'), 'CSV'),
+      h('div', { class: 'menu-pop' },
+        h('a', { class: 'menu-item', href: `/crawls/${c.id}/patterns.csv`, download: '' }, icon('download'), h('span', {}, 'パターンの一覧', h('div', { class: 'small muted' }, '代表のURL・ページ数'))),
+        h('a', { class: 'menu-item', href: `/crawls/${c.id}/pages.csv`, download: '' }, icon('download'), h('span', {}, '見つけたURLの一覧', h('div', { class: 'small muted' }, 'URLごとのパターン・HTTPの結果')))));
+
+    const tile = (k, label, ic, n, note) => h('div', { class: `stat ${k}` }, h('div', { class: 'label' }, icon(ic), label), h('div', { class: 'value' }, n), h('div', { class: 'delta' }, note));
+    const s = r.stats;
+    const countLabel = h('span');
+    const createBtn = h('button', { class: 'btn primary' }, icon('plus'), countLabel);
+    const tbody = h('tbody');
+    const all = h('input', { type: 'checkbox', 'aria-label': 'すべて選ぶ' });
+    const sync = () => {
+      countLabel.textContent = `選んだ ${picked.size} 件の監査設定を作る`;
+      createBtn.disabled = picked.size === 0;
+      const shown = pats.filter((p) => !onlyUncovered || !p.projects.length);
+      all.checked = shown.length > 0 && shown.every((p) => picked.has(p.pattern));
+    };
+    const rows = () => tbody.replaceChildren(...pats.filter((p) => !onlyUncovered || !p.projects.length).map((p) => {
+      const cb = h('input', { type: 'checkbox', checked: picked.has(p.pattern), 'aria-label': p.pattern });
+      cb.addEventListener('change', () => { if (cb.checked) picked.add(p.pattern); else picked.delete(p.pattern); sync(); });
+      return h('tr', {},
+        h('td', {}, cb),
+        h('td', {},
+          h('code', { class: 'nowrap' }, p.pattern),
+          p.mixed ? h('div', {}, h('span', { class: 'chip st-warn', title: '開いたページどうしの作りが違います。別のテンプレートが混ざっているかもしれません' }, icon('alert'), '作りがばらつく')) : null,
+          p.samples.length > 1 ? h('details', { class: 'small' }, h('summary', { class: 'muted', style: 'cursor:pointer' }, '例'),
+            h('ul', { style: 'margin:4px 0;padding-left:18px' }, p.samples.map((u) => h('li', {}, h('a', { href: u, target: '_blank', rel: 'noopener' }, u))))) : null),
+        h('td', { class: 'num nowrap' }, p.pages, h('div', { class: 'small muted' }, `開いた ${p.visited}`)),
+        h('td', { style: 'max-width:420px;word-break:break-all' },
+          h('a', { href: p.representative, target: '_blank', rel: 'noopener' }, p.representative),
+          p.title ? h('div', { class: 'small muted' }, p.title) : null),
+        h('td', { class: 'num' }, p.targets ?? h('span', { class: 'muted', title: 'このパターンのページは開いていません' }, '—')),
+        h('td', {}, p.projects.length
+          ? p.projects.map((pr) => h('div', {}, h('a', { href: `#/p/${pr.id}` }, icon('check'), ' ', pr.name)))
+          : h('span', { class: 'chip st-warn' }, '設定なし')));
+    }));
+    all.addEventListener('change', () => {
+      for (const p of pats.filter((x) => !onlyUncovered || !x.projects.length)) { if (all.checked) picked.add(p.pattern); else picked.delete(p.pattern); }
+      rows(); sync();
+    });
+    const filter = h('input', { type: 'checkbox' });
+    filter.addEventListener('change', () => { onlyUncovered = filter.checked; rows(); sync(); });
+
+    createBtn.addEventListener('click', async () => {
+      const n = picked.size;
+      const ok = await confirmDialog({
+        title: `${n} 件の監査設定を作りますか？`,
+        body: c.projectName
+          ? `各パターンの代表のURLで設定を作ります。「${c.projectName}」の設定・ホワイトリスト・保存したログイン状態を写します。`
+          : '各パターンの代表のURLで設定を作ります（ほかは既定値。あとで設定画面で変えられます）。広告の載ったサイトでは「通信を許可するホスト」を入れてから実行してください。',
+        ok: '作る',
+      });
+      if (!ok) return;
+      createBtn.disabled = true;
+      try {
+        const res = await api('POST', `/api/crawls/${c.id}/projects`, { patterns: [...picked] });
+        await refreshProjects();
+        toast(`${res.created.length} 件の設定を作りました`);
+        for (const note of res.notes || []) toast(note, 'error');
+        c = await api('GET', `/api/crawls/${c.id}`);
+        draw();
+      } catch (e) { toast(e.message, 'error'); createBtn.disabled = false; }
+    });
+
+    rows();
+    sync();
+    return [...head(csv),
+      ...r.warnings.map((w) => h('div', { class: 'notice', style: 'margin-bottom:12px' }, icon('alert'), h('div', {}, w))),
+      r.stoppedBy === 'maxPages' ? h('div', { class: 'info', style: 'margin-bottom:12px' }, icon('alert'),
+        h('div', {}, '開くページ数の上限で止めました。まだ開いていないページがあります（上限を増やして巡回し直すと、パターンが増えることがあります）。')) : null,
+      h('div', { class: 'grid-4', style: 'margin-bottom:20px' },
+        tile('', 'パターン', 'list', pats.length, '同じ作りのページのまとまり'),
+        tile(uncovered.length ? 'warn' : 'ok', '監査の設定が無いパターン', uncovered.length ? 'alert' : 'check', uncovered.length, uncovered.length ? '監査の抜けの候補' : 'すべて設定済み'),
+        tile('', '見つけたURL', 'search', s.discovered, s.fromSitemap ? `うちサイトマップ ${s.fromSitemap}件` : 'リンクから'),
+        tile('', '開いたページ', 'doc', s.visited, `エラー ${s.errors}件 ・ 安全のため開かなかった ${s.skippedUnsafe}件`)),
+      h('div', { class: 'card' },
+        h('div', { class: 'card-head' },
+          h('div', {}, h('h2', {}, '監査すべきURLパターン'),
+            h('div', { class: 'desc' }, ':num は数字、:id は数字を含むID、* は同じ形の別々の語（記事の名前など）。代表のURLは、開いたページのうちクリック対象が最も多いものです')),
+          h('label', { class: 'check' }, filter, '設定の無いものだけ表示')),
+        h('div', { class: 'card-body flush table-wrap' }, h('table', {},
+          h('thead', {}, h('tr', {}, h('th', {}, all), h('th', {}, 'パターン'), h('th', { class: 'num nowrap' }, 'ページ'), h('th', {}, '代表のURL'), h('th', { class: 'num nowrap', title: 'クリック対象の数' }, '要素'), h('th', { class: 'nowrap' }, '監査の設定'))),
+          tbody)),
+        h('div', { class: 'card-body spread' },
+          h('div', { class: 'small muted' }, c.projectName ? `「${c.projectName}」の設定・ホワイトリスト・ログイン状態を写して作ります` : 'URLだけを入れた設定を作ります（あとで設定画面で変えられます）'),
+          createBtn)),
+      h('details', { class: 'card' }, h('summary', { class: 'card-body small muted', style: 'cursor:pointer' }, 'ログ'), h('div', { class: 'card-body' }, logBox()))];
+  }
+
+  // 巡回中は進み具合を取り直す
+  every(1500, async () => {
+    if (c.status !== 'running') return;
+    try {
+      c = await api('GET', `/api/crawls/${id}`);
+      draw();
+      if (c.status !== 'running') toast(c.status === 'done' ? `巡回が終わりました（パターン ${c.summary.patterns}件）` : c.status === 'error' ? '巡回がエラーで終わりました' : '巡回を中止しました', c.status === 'error' ? 'error' : 'info');
+    } catch { /* 一時的な失敗は無視 */ }
+  });
+  draw();
+}

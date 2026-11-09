@@ -153,7 +153,7 @@ export function setDirtyCheck(fn) { dirtyCheck = fn; onLeave(() => { if (dirtyCh
 export const isDirty = () => !!(dirtyCheck && dirtyCheck());
 
 // ---- 共有の状態（サイドバーと各ページで使う） ----
-export const state = { projects: [], running: null, listeners: new Set() };
+export const state = { projects: [], running: null, crawling: null, listeners: new Set() };
 export async function refreshProjects() {
   try { state.projects = await api('GET', '/api/projects'); } catch { /* 無視 */ }
   for (const fn of state.listeners) fn();

@@ -1,0 +1,130 @@
+// 巡回とURLパターンの抽出の動作確認（npm test から呼ぶ）
+import assert from 'node:assert/strict';
+import { launchBrowser } from '../src/browser.js';
+import { resolveConfig } from '../src/config.js';
+import { crawlSite, resolveCrawlOptions } from '../src/crawl.js';
+import { startCrawlSite } from './fixtures/crawl-site.js';
+import { classifySegment, extractPatterns, matchesPattern, normalizeUrl } from '../src/url-patterns.js';
+
+let failed = 0;
+async function test(name: string, fn: () => Promise<void> | void) {
+  try { await fn(); console.log(`✓ ${name}`); } catch (e: any) { failed++; console.log(`✗ ${name}\n  ${e.stack ?? e.message}`); }
+}
+
+// ---------------- 部品 ----------------
+
+await test('URLの正規化: # と計測用クエリを落とし、クエリをキー順に並べる', () => {
+  assert.equal(normalizeUrl('https://ex.com/a?b=2&utm_source=x&a=1&gclid=z#top'), 'https://ex.com/a?a=1&b=2');
+  assert.equal(normalizeUrl('https://ex.com/a?b=2', { ignoreQuery: true }), 'https://ex.com/a');
+  assert.equal(normalizeUrl('mailto:a@ex.com'), null);
+});
+
+await test('パスの区切りの分類: 数字・日付・UUID・ハッシュ・ID は値、語は固定', () => {
+  assert.equal(classifySegment('12345'), ':num');
+  assert.equal(classifySegment('20240501'), ':date');
+  assert.equal(classifySegment('2024-05'), ':date');
+  assert.equal(classifySegment('123.html'), ':num.html');
+  assert.equal(classifySegment('3f2504e0-4f89-11d3-9a0c-0305e82c3301'), ':uuid');
+  assert.equal(classifySegment('a94a8fe5ccb19ba61c4c'), ':hash');
+  assert.equal(classifySegment('p12345'), ':id');
+  assert.equal(classifySegment('news'), null);
+  assert.equal(classifySegment('top10'), null);
+  assert.equal(classifySegment('index.html'), null);
+});
+
+await test('作りの違うページは、兄弟が多くてもまとめない', () => {
+  const fp = (k: string) => new Set(['header', 'footer', 'nav', ...Array.from({ length: 8 }, (_, i) => `${k}-${i}`)]);
+  const page = (path: string, kind: string) => ({ url: `https://ex.com${path}`, depth: 1, visited: true, targets: 3, fingerprint: fp(kind) });
+  const statics = ['about', 'contact', 'privacy', 'terms', 'faq', 'help'].map((s) => page(`/${s}`, s));
+  const blog = ['a', 'b', 'c', 'd', 'e'].map((s) => page(`/blog/${s}`, 'blog'));
+  const pats = extractPatterns([page('/', 'top'), ...statics, ...blog]).map((p) => p.pattern);
+  assert.ok(pats.includes('/blog/*'), pats.join(' '));
+  for (const s of statics) assert.ok(pats.includes(new URL(s.url).pathname), `${s.url} がまとめられた: ${pats.join(' ')}`);
+});
+
+await test('パターンへの当てはめ（既存の設定がどのパターンか）', () => {
+  const [p] = extractPatterns(['1', '2', '3'].map((n) => ({ url: `https://ex.com/news/${n}`, depth: 1, visited: false })));
+  assert.equal(p.pattern, '/news/:num');
+  assert.ok(matchesPattern(p, 'https://ex.com/news/999?utm_source=x'));
+  assert.ok(!matchesPattern(p, 'https://ex.com/news/abc'));
+  assert.ok(!matchesPattern(p, 'https://other.com/news/1'));
+  assert.ok(!matchesPattern(p, 'https://ex.com/news/1?page=2'));
+});
+
+await test('巡回の設定の検証', () => {
+  assert.equal(resolveCrawlOptions({}).maxPages, 100);
+  assert.throws(() => resolveCrawlOptions({ maxPages: 0 }), /開くページ数/);
+  assert.throws(() => resolveCrawlOptions({ include: ['('] }), /正規表現/);
+});
+
+// ---------------- 実際に巡回する ----------------
+
+const site = await startCrawlSite();
+const { hits, visited, port, SLUGS } = site;
+
+const { browser } = await launchBrowser('auto', true);
+try {
+  const cfg = resolveConfig({ url: `http://127.0.0.1:${port}/`, settleMs: 0 });
+  const result = await crawlSite(browser, cfg, { maxPages: 100, delayMs: 0, concurrency: 3 });
+  const byPat = new Map(result.patterns.map((p) => [p.pattern, p]));
+  const pats = [...byPat.keys()];
+
+  await test('巡回: テンプレートごとのパターンにまとまる', () => {
+    for (const want of ['/', '/news', '/news?page=*', '/news/:num', '/products', '/products/*', '/products/*/:id', '/blog/*', '/about', '/contact', '/privacy', '/terms', '/faq']) {
+      assert.ok(byPat.has(want), `${want} がありません: ${pats.join(' ')}`);
+    }
+    assert.equal(pats.length, 13, pats.join(' '));
+  });
+  await test('巡回: 数字で決まる形は数件だけ開き、残り（サイトマップの分も）は見つけただけにする', () => {
+    const news = byPat.get('/news/:num')!;
+    assert.equal(news.visited, 3);
+    assert.ok(news.pages >= 21 + 10, `pages=${news.pages}`);
+    assert.ok(result.stats.fromSitemap >= 21);
+    assert.equal(byPat.get('/blog/*')!.pages, SLUGS.length);
+  });
+  await test('巡回: 代表のURLは開いたページで、クリック対象の数を持つ', () => {
+    const p = byPat.get('/products/*/:id')!;
+    assert.match(p.representative, /\/products\/[a-z]+\/p\d+$/);
+    assert.ok((p.targets ?? 0) > 0);
+    assert.ok(!result.patterns.some((x) => x.mixed), result.patterns.filter((x) => x.mixed).map((x) => x.pattern).join(' '));
+  });
+  await test('巡回: 転送・404・ページ以外・別サイトはパターンに入れない', () => {
+    assert.ok(!pats.includes('/old') && !pats.includes('/missing'), pats.join(' '));
+    assert.ok(result.pages.find((p) => p.url.endsWith('/old'))?.redirectedTo?.endsWith('/about'));
+    assert.equal(result.pages.find((p) => p.url.endsWith('/missing'))?.error, 'HTTP 404');
+    assert.ok(!visited.includes('/files/doc.pdf'));
+    assert.ok(result.stats.offsite > 0);
+  });
+  await test('巡回: ログアウト・削除らしいURLは開かない', () => {
+    assert.ok(!visited.includes('/logout') && !visited.includes('/account/delete'), visited.join(' '));
+    assert.ok(result.stats.skippedUnsafe >= 2);
+  });
+  await test('巡回: GA4送信・POST は対象サイトに届かない', () => {
+    assert.deepEqual(hits, []);
+    assert.ok(result.stats.blockedRequests > 0);
+  });
+  await test('巡回: 画像は読み込まない', () => {
+    assert.ok(!visited.includes('/x.png'));
+  });
+  await test('巡回: 上限で止まる（開くページ数）', async () => {
+    const r = await crawlSite(browser, cfg, { maxPages: 5, delayMs: 0, sitemap: false });
+    assert.equal(r.stats.visited, 5);
+    assert.equal(r.stoppedBy, 'maxPages');
+  });
+  await test('巡回: 対象にするパス・外すパス', async () => {
+    const r = await crawlSite(browser, cfg, { maxPages: 30, delayMs: 0, sitemap: false, include: ['^/$', '^/products'], exclude: ['shirts'] });
+    assert.ok(r.pages.every((p) => /\/$|\/products/.test(new URL(p.url).pathname)), r.pages.map((p) => p.url).join(' '));
+    assert.ok(!r.pages.some((p) => p.url.includes('shirts')));
+  });
+  await test('巡回: 中止できる', async () => {
+    const ctrl = new AbortController();
+    const pr = crawlSite(browser, cfg, { maxPages: 100, delayMs: 200 }, { signal: ctrl.signal, onProgress: (p) => { if (p.visited >= 2) ctrl.abort(); } });
+    await assert.rejects(pr, /中止/);
+  });
+} finally {
+  await browser.close();
+  site.server.close();
+}
+
+if (failed) { console.log(`\n${failed} 件失敗`); process.exit(1); }
+console.log('\n巡回: すべて成功');
