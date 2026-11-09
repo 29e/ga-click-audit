@@ -1,9 +1,14 @@
 /**
  * 監査結果を Excel（.xlsx）に書き出す。Google スプレッドシートにアップロードしてもそのまま開ける。
- *   概要 / 要素一覧 / パラメータ明細 / 問題一覧 の4シート
+ *   Claudeへの指示 / 概要 / 要素一覧 / パラメータ明細 / 問題一覧 / 実行明細 / dataLayer / ホワイトリスト
+ * 先頭の「Claudeへの指示」と後ろの3シートは、このファイルを Claude（AI）に渡して分析させるためのもの。
  */
 import ExcelJS from 'exceljs';
+import type { AuditConfig, Whitelist } from './config.js';
+import { claudeGuideRows } from './claude-guide.js';
 import type { Issue, ParamRole, Status, TargetResult } from './judge.js';
+import type { ObservedEvent, RunResult } from './runner.js';
+import { whitelistToRows } from './whitelist-rows.js';
 import { mergeSkipped, type SkippedLike } from './skipped.js';
 
 export interface XlsxInput {
@@ -19,6 +24,44 @@ export interface XlsxInput {
   scenarios?: { name: string; targets: number; error?: string; skipped?: SkippedLike[] }[];
   skipped?: { reason: string; tag: string; text: string; href?: string }[];
   results: TargetResult[];
+  /** 判定の前提になった実行設定（古い実行には無い） */
+  settings?: AuditSettings;
+  /** 照合に使ったホワイトリスト（観測のみ・古い実行には無い） */
+  whitelist?: Whitelist | null;
+}
+
+/** results.json に残す実行設定。パスワード・Cookie などは含めない */
+export interface AuditSettings {
+  normalRuns: number;
+  waitAfterClickMs: number;
+  flushWaitMs: number;
+  clickWindowMs: number;
+  settleMs: number;
+  stubNavigation: boolean;
+  blockSend: boolean;
+  ignoreEvents: string[];
+  targetSelector: string;
+  targetExclude: string[];
+  targetMax: number;
+  allowHosts?: string[];
+  allowUnsafeRequests: boolean;
+  excludeDangerous: boolean;
+  excludeLogout: boolean;
+  viewport: { width: number; height: number };
+  userAgent?: string;
+  usedLogin: boolean;
+  usedBasicAuth: boolean;
+}
+
+export function pickSettings(c: AuditConfig): AuditSettings {
+  return {
+    normalRuns: c.normalRuns, waitAfterClickMs: c.waitAfterClickMs, flushWaitMs: c.flushWaitMs, clickWindowMs: c.clickWindowMs, settleMs: c.settleMs,
+    stubNavigation: c.stubNavigation, blockSend: c.blockSend, ignoreEvents: c.ignoreEvents,
+    targetSelector: c.targets.selector, targetExclude: c.targets.exclude, targetMax: c.targets.max,
+    allowHosts: c.network.allowHosts, allowUnsafeRequests: !!c.network.allowUnsafeRequests,
+    excludeDangerous: c.excludeDangerous, excludeLogout: c.excludeLogout, viewport: c.viewport, userAgent: c.userAgent,
+    usedLogin: !!c.storageState, usedBasicAuth: !!c.auth?.basic,
+  };
 }
 
 export interface XlsxOptions {
@@ -41,6 +84,7 @@ const ISSUE_LABEL: Record<Issue['code'], string> = {
   click_error: 'クリックできなかった',
   click_missed: 'クリックが別の要素に当たった',
 };
+const MODE_LABEL: Record<RunResult['mode'], string> = { normal: '通常', hold: '遷移停止' };
 const ROLE_LABEL: Record<ParamRole, string> = { required: '必須', optional: '任意', global: '共通', unlisted: '登録外', observed: '観測' };
 const DEVICE_LABEL: Record<string, string> = { pc: 'PC', iphone: 'iPhone', android: 'Android' };
 
@@ -104,6 +148,9 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
   const summary = input.summary ?? { ng: count('ng'), warn: count('warn'), ok: count('ok'), targets: results.length };
   const blockedTotal = results.reduce((a, r) => a + r.runs.reduce((b, x) => b + (x.blockedCount ?? 0), 0), 0);
 
+  // 先頭に Claude への指示（ファイルを渡したときに最初に読まれるように）。中身は最後に書く
+  const guide = wb.addWorksheet('Claudeへの指示');
+
   // ---- 概要 ----
   const ov = wb.addWorksheet('概要');
   ov.columns = [{ key: 'k', width: 22 }, { key: 'v', width: 80, style: { alignment: { horizontal: 'left' } } }];
@@ -120,12 +167,40 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
     ['OK', summary.ok],
     ['遮断した通信（GET以外）', blockedTotal],
   ];
+  const st = input.settings;
+  const yn = (b: boolean) => (b ? 'はい' : 'いいえ');
+  const settingRows: [string, string | number][] = st ? [
+    ['通常モードの回数', st.normalRuns],
+    ['クリック後の待ち時間', `${st.waitAfterClickMs}ms（さらに送信を吐き出させて ${st.flushWaitMs}ms）`],
+    ['クリック後の受付時間', st.clickWindowMs ? `${st.clickWindowMs}ms（これより後の dataLayer.push で送られたイベントは判定外）` : '0（無効）'],
+    ['読み込み後の待ち時間', `${st.settleMs}ms`],
+    ['除外するイベント', st.ignoreEvents.join(', ')],
+    ['遷移先を空ページにする', yn(st.stubNavigation)],
+    ['GA4への送信を止める', yn(st.blockSend)],
+    ['クリック対象', st.targetSelector],
+    ['対象から除外', st.targetExclude.join(', ')],
+    ['対象の上限', st.targetMax],
+    ['通信を許可するホスト', st.allowHosts?.join(', ') || '（制限なし）'],
+    ['GET以外の通信を通す', yn(st.allowUnsafeRequests)],
+    ['危険そうな要素を押さない', yn(st.excludeDangerous)],
+    ['ログアウトを押さない', yn(st.excludeLogout)],
+    ['画面サイズ', `${st.viewport.width}×${st.viewport.height}`],
+    ['ログイン状態', st.usedLogin ? '保存したログイン状態で実行' : 'ログインなし'],
+    ['Basic認証', yn(st.usedBasicAuth)],
+    ...(st.userAgent ? [['UA', st.userAgent] as [string, string]] : []),
+    ['登録外パラメータを許可', input.whitelist ? yn(!!input.whitelist.allowUnlistedParams) : ''],
+  ] : [];
   ov.addRow(['GAクリック監査の結果']).font = { bold: true, size: 14 };
   ov.addRow([]);
   for (const [k, v] of kv) {
     const row = ov.addRow([k, v]);
     row.getCell(1).font = { bold: true };
     if (FILL[k]) row.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: FILL[k] } };
+  }
+  if (settingRows.length) {
+    ov.addRow([]);
+    ov.addRow(['実行設定（判定の前提）']).font = { bold: true };
+    for (const [k, v] of settingRows) ov.addRow([k, clip(v)]).getCell(1).font = { bold: true };
   }
   if (input.scenarios?.length) {
     ov.addRow([]);
@@ -141,9 +216,13 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
   ov.addRow([]);
   ov.addRow(['シートの見方']).font = { bold: true };
   for (const line of [
+    ['Claudeへの指示', 'このファイルを Claude（AI）に渡して分析させるときの指示と、各シート・用語の説明'],
     ['要素一覧', 'クリックした要素1つにつき1行。判定・送られたイベント・問題点'],
     ['パラメータ明細', 'イベントのパラメータ1つにつき1行。ピボットテーブルで「イベント×パラメータ」を集計できます'],
     ['問題一覧', '指摘1件につき1行。重大度・種類で絞り込めます'],
+    ['実行明細', 'クリック1回で観測したイベント1件につき1行（判定外も含む）'],
+    ['dataLayer', 'クリック1回の間の dataLayer.push 1件につき1行'],
+    ['ホワイトリスト', '照合に使った計測仕様と、それぞれを観測した要素の数'],
   ]) ov.addRow(line);
 
   // ---- 要素一覧 ----
@@ -163,6 +242,12 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
     { header: '判定外のイベント', key: 'other', width: 24, wrap: true },
     { header: '遮断した通信', key: 'blocked', width: 12 },
     { header: 'セレクタ', key: 'selector', width: 40, wrap: true },
+    { header: 'リンクのtarget', key: 'linkTarget', width: 10 },
+    { header: '位置X', key: 'x', width: 7 },
+    { header: '位置Y', key: 'y', width: 7 },
+    { header: '幅', key: 'w', width: 6 },
+    { header: '高さ', key: 'h', width: 6 },
+    { header: '画面外', key: 'offscreen', width: 7 },
     ...(withImages ? [{ header: 'キャプチャ', key: 'image', width: 46 }] : []),
   ]);
   const IMG_W = 320; // 貼る画像の幅（px）
@@ -183,6 +268,12 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
       other: clip([...new Set(r.otherEvents.map((e) => `${e.name}${e.lateTrigger ? '（クリック後の別のきっかけ）' : e.onOrigin ? '' : '（他）'}`))].join('\n')),
       blocked: r.runs.reduce((a, x) => a + (x.blockedCount ?? 0), 0) || undefined,
       selector: clip(t.selector),
+      linkTarget: t.linkTarget,
+      x: t.box ? Math.round(t.box.x) : undefined,
+      y: t.box ? Math.round(t.box.y) : undefined,
+      w: t.box ? Math.round(t.box.width) : undefined,
+      h: t.box ? Math.round(t.box.height) : undefined,
+      offscreen: t.offscreen ? 'はい' : undefined,
     });
     paintStatus(row.getCell('status'));
     const crop = opts.crops?.get(t.index);
@@ -228,6 +319,7 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
     { header: '要素の文字', key: 'text', width: 28, wrap: true },
     { header: '重大度', key: 'level', width: 9 },
     { header: '種類', key: 'kind', width: 24 },
+    { header: '問題コード', key: 'code', width: 20 },
     { header: 'イベント', key: 'event', width: 22 },
     { header: '内容', key: 'message', width: 70, wrap: true },
   ]);
@@ -235,13 +327,151 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
   const all = results.flatMap((r) => r.issues.map((i) => ({ r, i })))
     .sort((a, b) => order[a.i.level] - order[b.i.level] || a.r.target.index - b.r.target.index);
   for (const { r, i } of all) {
-    const row = is.addRow({ index: r.target.index, text: clip(r.target.text), level: LEVEL_LABEL[i.level], kind: ISSUE_LABEL[i.code] ?? i.code, event: i.event ?? '', message: clip(i.message) });
+    const row = is.addRow({ index: r.target.index, text: clip(r.target.text), level: LEVEL_LABEL[i.level], kind: ISSUE_LABEL[i.code] ?? i.code, code: i.code, event: i.event ?? '', message: clip(i.message) });
     paintStatus(row.getCell('level'));
   }
   if (!all.length) is.addRow({ message: '問題はありませんでした' });
   finish(is);
 
+  addRunSheets(wb, results);
+  addWhitelistSheet(wb, input, results);
+
+  guide.columns = [{ key: 'k', width: 24 }, { key: 'v', width: 120 }];
+  guide.addRow(['GAクリック監査の結果を Claude で分析するための指示']).font = { bold: true, size: 14 };
+  for (const g of claudeGuideRows({ observeOnly: !!input.observeOnly, hasWhitelist: !!input.whitelist, issueLabels: ISSUE_LABEL })) {
+    if ('h' in g) {
+      guide.addRow([]);
+      const row = guide.addRow([g.h]);
+      row.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+      row.getCell(1).fill = row.getCell(2).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: HEADER_FILL } };
+      continue;
+    }
+    const row = guide.addRow(g);
+    row.getCell(1).font = { bold: true };
+    row.alignment = { vertical: 'top', wrapText: true };
+    // 人が書く欄は色を付けて、書き込む場所だと分かるようにする
+    if (g[0] && !g[1]) row.getCell(2).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFBE6' } };
+  }
+
   return Buffer.from(await wb.xlsx.writeBuffer());
+}
+
+const json = (v: unknown) => (v && typeof v === 'object' && Object.keys(v).length ? clip(JSON.stringify(v)) : undefined);
+
+/** 実行明細（クリック1回×イベント1件）と dataLayer（クリック1回×push 1件）。判定の根拠を確かめるための生データ */
+function addRunSheets(wb: ExcelJS.Workbook, results: TargetResult[]) {
+  const rs = sheet(wb, '実行明細', [
+    { header: '番号', key: 'index', width: 6 },
+    { header: '要素の文字', key: 'text', width: 24, wrap: true },
+    { header: 'モード', key: 'mode', width: 9 },
+    { header: '回', key: 'run', width: 5 },
+    { header: 'クリック結果', key: 'click', width: 22, wrap: true },
+    { header: 'イベント名', key: 'event', width: 22 },
+    { header: '経過ms', key: 't', width: 8 },
+    { header: '送信経路', key: 'sources', width: 16 },
+    { header: '扱い', key: 'use', width: 26, wrap: true },
+    { header: 'パラメータ', key: 'params', width: 60, wrap: true },
+    { header: 'ユーザープロパティ', key: 'userProps', width: 30, wrap: true },
+    { header: '送信したページ', key: 'pageUrl', width: 34, wrap: true },
+    { header: '遷移', key: 'nav', width: 30, wrap: true },
+    { header: '遮断した通信', key: 'blocked', width: 30, wrap: true },
+  ]);
+  const dl = sheet(wb, 'dataLayer', [
+    { header: '番号', key: 'index', width: 6 },
+    { header: '要素の文字', key: 'text', width: 24, wrap: true },
+    { header: 'モード', key: 'mode', width: 9 },
+    { header: '回', key: 'run', width: 5 },
+    { header: '経過ms', key: 't', width: 8 },
+    { header: 'event', key: 'event', width: 24 },
+    { header: '内容', key: 'entry', width: 80, wrap: true },
+  ]);
+  const evKey = (e: ObservedEvent) => `${e.name}\u0000${e.t}\u0000${JSON.stringify(e.params)}`;
+  for (const r of results) {
+    const text = clip(r.target.text || `<${r.target.tag}>`);
+    // 遷移停止モードで「クリック後の別のきっかけ」として外したイベント
+    const late = new Map(r.otherEvents.filter((e) => e.lateTrigger).map((e) => [evKey(e), e.lateTrigger!]));
+    const clicked = r.runs.filter((x) => !x.error);
+    const allMissed = clicked.length > 0 && clicked.every((x) => x.clickHit && !x.clickHit.ok);
+    const nth: Record<string, number> = {};
+    for (const run of r.runs) {
+      const n = (nth[run.mode] = (nth[run.mode] ?? 0) + 1);
+      const base = { index: r.target.index, text, mode: MODE_LABEL[run.mode], run: n };
+      const click = run.error ? `失敗: ${run.error}` : !run.clickHit ? '' : run.clickHit.ok ? '届いた' : `別の要素に当たった: ${run.clickHit.on ?? ''}`;
+      const nav = clip(run.navigations.map((x) => (x.popup ? `[別タブ] ${x.url}` : x.url)).join('\n')) || undefined;
+      const blocked = run.blockedCount ? clip(`${run.blockedCount}件: ${(run.blockedRequests ?? []).map((b) => `${b.method} ${b.url}`).join('\n')}`) : undefined;
+      const use = (e: ObservedEvent) => {
+        if (e.ignored) return '判定外（除外するイベント）';
+        if (!e.onOrigin) return '判定外（遷移先のページ）';
+        if (allMissed) return '判定外（クリックが別の要素に当たった）';
+        if (run.mode === 'hold' && late.has(evKey(e))) return `判定外（クリック後の別のきっかけ: ${late.get(evKey(e))}）`;
+        if (run.clickHit && !run.clickHit.ok) return '判定外（この回はクリックが外れた）';
+        return run.mode === 'hold' ? '判定の基準' : '欠損の比較に使用';
+      };
+      if (!run.events.length) rs.addRow({ ...base, click, event: '（送信なし）', nav, blocked });
+      for (const e of [...run.events].sort((a, b) => a.t - b.t)) {
+        rs.addRow({
+          ...base, click, event: e.name, t: Math.round(e.t), sources: e.sources.join(', '), use: use(e),
+          params: json(e.params), userProps: json(e.userProps), pageUrl: clip(e.pageUrl), nav, blocked,
+        });
+      }
+      for (const d of run.dataLayer) {
+        const ev = d.entry && typeof d.entry === 'object' ? (typeof d.entry.event === 'string' ? d.entry.event : typeof d.entry[0] === 'string' ? `gtag(${d.entry[0]}${typeof d.entry[1] === 'string' ? `, ${d.entry[1]}` : ''})` : '') : '';
+        let entry: string | undefined;
+        try { entry = JSON.stringify(d.entry); } catch { entry = String(d.entry); }
+        dl.addRow({ ...base, t: Math.round(d.t), event: ev, entry: clip(entry && entry.length > 2000 ? `${entry.slice(0, 2000)}…（以下省略）` : entry) });
+      }
+    }
+  }
+  finish(rs);
+  if (dl.rowCount === 1) dl.addRow({ entry: 'dataLayer.push は観測されませんでした' });
+  finish(dl);
+}
+
+/** 照合に使ったホワイトリストと、それぞれを観測した要素の数（仕様にあるのに一度も送られなかったものを見つける） */
+function addWhitelistSheet(wb: ExcelJS.Workbook, input: XlsxInput, results: TargetResult[]) {
+  const ws = sheet(wb, 'ホワイトリスト', [
+    { header: 'イベント', key: 'event', width: 24 },
+    { header: 'パラメータ', key: 'param', width: 24 },
+    { header: '区分', key: 'kind', width: 9 },
+    { header: '許可値', key: 'values', width: 40, wrap: true },
+    { header: 'イベントを観測した要素数', key: 'eventSeen', width: 14 },
+    { header: 'パラメータが付いていた要素数', key: 'paramSeen', width: 14 },
+  ]);
+  if (!input.whitelist) {
+    ws.addRow({ event: input.observeOnly ? 'ホワイトリスト未指定（観測のみ）' : 'この実行の記録にはホワイトリストが含まれていません（古い実行）' });
+    return;
+  }
+  // 要素ごとに、送られたイベント名と、そのイベントに付いていたパラメータ
+  const seen = new Map<string, { n: number; params: Map<string, number> }>();
+  for (const r of results) {
+    const perEl = new Map<string, Set<string>>();
+    for (const c of r.checks) {
+      const s = perEl.get(c.event.name) ?? new Set<string>();
+      for (const p of Object.keys(c.event.params)) s.add(p);
+      perEl.set(c.event.name, s);
+    }
+    for (const [name, params] of perEl) {
+      const e = seen.get(name) ?? { n: 0, params: new Map() };
+      e.n++;
+      for (const p of params) e.params.set(p, (e.params.get(p) ?? 0) + 1);
+      seen.set(name, e);
+    }
+  }
+  const kindLabel = { required: '必須', optional: '任意', global: '共通' } as const;
+  for (const w of whitelistToRows(input.whitelist)) {
+    let eventSeen: number;
+    let paramSeen: number | undefined;
+    if (w.event === '*') {
+      eventSeen = [...seen.values()].reduce((a, e) => a + e.n, 0);
+      paramSeen = [...seen.values()].reduce((a, e) => a + (e.params.get(w.param) ?? 0), 0);
+    } else {
+      eventSeen = seen.get(w.event)?.n ?? 0;
+      paramSeen = w.param ? seen.get(w.event)?.params.get(w.param) ?? 0 : undefined;
+    }
+    const row = ws.addRow({ event: w.event, param: w.param, kind: kindLabel[w.kind], values: clip(w.values), eventSeen, paramSeen });
+    if (eventSeen === 0 || paramSeen === 0) row.getCell(paramSeen === 0 && eventSeen > 0 ? 'paramSeen' : 'eventSeen').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: FILL['要確認'] } };
+  }
+  finish(ws);
 }
 
 /** ダウンロード用のファイル名（Windows でも使えない文字を除く） */

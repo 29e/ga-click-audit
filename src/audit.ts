@@ -4,7 +4,7 @@ import YAML from 'yaml';
 import { launchBrowser } from './browser.js';
 import { loadConfig, type AuditConfig, type Whitelist } from './config.js';
 import { draftWhitelist, judge, type TargetResult } from './judge.js';
-import { buildXlsx } from './export-xlsx.js';
+import { buildXlsx, pickSettings } from './export-xlsx.js';
 import { mergeSkipped } from './skipped.js';
 import { renderReport } from './report.js';
 import { pool, runOnce, snapshot, type Mode } from './runner.js';
@@ -101,6 +101,10 @@ export async function runAuditWith(
       scenarios: snap.scenarios.map(({ overview, ...rest }) => rest),
       /** 安全のためクリックしなかった要素（ログアウト・退会・購入などらしいもの） */
       skipped: snap.skipped,
+      /** 判定の前提になった実行設定（パスワード・Cookie は含めない）。Excel の概要に出す */
+      settings: pickSettings(config),
+      /** 照合に使ったホワイトリスト（Excel の「ホワイトリスト」シートに出す） */
+      whitelist,
       results,
     };
     await writeFile(path.join(outputDir, 'results.json'), JSON.stringify(resultsFile, null, 2));
