@@ -12,6 +12,8 @@ import { resolveConfig, type Whitelist } from '../src/config.js';
 import { filterStorageState, registrableDomain } from '../src/session-filter.js';
 import { checkEvent, judge } from '../src/judge.js';
 import { parseCollect } from '../src/collect.js';
+import { initScript } from '../src/browser-scripts.js';
+import { mergeBodilessHits } from '../src/runner.js';
 import { regexRisk, regexTest, RegexTimeoutError } from '../src/safe-regex.js';
 import { csvToRows, rowsToCsv, rowsToWhitelist, whitelistToRows } from '../src/whitelist-rows.js';
 import { contextOptionsFor, DEVICES } from '../src/devices.js';
@@ -39,7 +41,8 @@ function serve(port: number, auth?: { user: string; pass: string }): Promise<Ser
     if (req.method === 'POST') demoPosts.push(p);
     try {
       const f = path.join(site, path.normalize(p === '/' ? 'index.html' : p));
-      res.writeHead(200, { 'content-type': f.endsWith('.js') ? 'text/javascript' : 'text/html; charset=utf-8' }).end(await readFile(f));
+      const body = await readFile(f); // 先に読む（無いファイルで 200 を書いた後に 404 を書こうとして落ちないように）
+      res.writeHead(200, { 'content-type': f.endsWith('.js') ? 'text/javascript' : 'text/html; charset=utf-8' }).end(body);
     } catch { res.writeHead(404).end(); }
   });
   return new Promise((r) => s.listen(port, '127.0.0.1', () => r(s)));
@@ -381,6 +384,50 @@ try {
       assert.ok(x.dataLayer.every((d) => JSON.stringify(d.entry).length < 16 * 1024));
       assert.ok(x.dataLayer.some((d) => d.entry?.__truncated === true));
     }
+  });
+  await test('ページ内フック: Blob・Request・バイト列の本文も読み、通信側と同じ文字列になる', async () => {
+    const browser = await chromium.launch();
+    try {
+      const ctx = await browser.newContext();
+      const hooked = new Map<string, string | null>();
+      const net = new Map<string, string | null>();
+      await ctx.exposeBinding('__gaAuditReport', (_src, p: any) => { if (p?.kind === 'hit') hooked.set(new URL(p.url).searchParams.get('_s')!, p.body); });
+      await ctx.addInitScript({ content: initScript({ patterns: ['/g/collect$'], dataLayerName: 'dataLayer' }) });
+      // runner と同じく route を通す（route が無いと Playwright は Blob の本文を読めない）
+      await ctx.route('**/*', (r) => r.fallback());
+      ctx.on('request', (r) => { if (r.url().includes('/g/collect')) net.set(new URL(r.url()).searchParams.get('_s')!, r.postData()); });
+      const page = await ctx.newPage();
+      await page.goto('http://127.0.0.1:4791/blank');
+      await page.evaluate(`(async () => {
+        navigator.sendBeacon('/g/collect?v=2&_s=1', new Blob(['en=a_blob&ep.x=1\\nen=b_blob'], { type: 'text/plain' }));
+        await fetch(new Request('/g/collect?v=2&_s=2', { method: 'POST', body: 'en=c_req' }));
+        const x = new XMLHttpRequest(); x.open('POST', '/g/collect?v=2&_s=3'); x.send(new TextEncoder().encode('en=d_bytes'));
+        await fetch('/g/collect?v=2&_s=4', { method: 'POST', body: new FormData() });
+        await fetch('/g/collect?v=2&_s=5', { method: 'POST', body: new URLSearchParams('en=e_usp') });
+      })()`);
+      await page.waitForTimeout(500);
+      assert.equal(hooked.get('1'), 'en=a_blob&ep.x=1\nen=b_blob');
+      assert.deepEqual(parseCollect('https://x.example/g/collect?v=2&_s=1', hooked.get('1')).map((e) => e.name), ['a_blob', 'b_blob']);
+      assert.equal(hooked.get('2'), 'en=c_req');
+      assert.equal(hooked.get('3'), 'en=d_bytes');
+      assert.equal(hooked.get('4'), null); // FormData は読まない
+      assert.equal(hooked.get('5'), 'en=e_usp');
+      // 通信側と同じ本文 → 同じ送信は1件にまとまる。Request の本文を読んでも送信そのものは壊れない
+      for (const k of ['1', '2', '3', '5']) assert.equal(hooked.get(k), net.get(k), `_s=${k}`);
+    } finally { await browser.close(); }
+  });
+  await test('本文の読めなかった送信は、同じURLで本文の読めた送信にまとめる（通信なしの誤検知を防ぐ）', async () => {
+    const u = 'https://x.example/g/collect?v=2&_s=7';
+    const merged = mergeBodilessHits([
+      { url: u, body: 'en=a\nen=b', t: 30, sources: new Set(['page-hook']), hookOrigin: true },
+      { url: u, body: null, t: 10, sources: new Set(['network']), netOrigin: true },
+      { url: 'https://x.example/g/collect?v=2&_s=8&en=c', body: null, t: 40, sources: new Set(['network']), netOrigin: false },
+    ]);
+    assert.equal(merged.length, 2);
+    assert.deepEqual([...merged[0].sources].sort(), ['network', 'page-hook']);
+    assert.equal(merged[0].t, 10);
+    assert.equal(merged[0].hookOrigin, true);
+    assert.equal(merged[1].body, null); // 本文つきの相手がいなければそのまま残す
   });
   await test('M4: parseCollect は不正な入力で例外を投げない', async () => {
     assert.deepEqual(parseCollect('https://x.example/g/collect?en=a', {} as any).map((e) => e.name), ['a']);

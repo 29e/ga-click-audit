@@ -74,12 +74,33 @@ export interface RunResult {
   blockedCount?: number;
 }
 
-interface RawHit {
+export interface RawHit {
   url: string; body: string | null; t: number; sources: Set<HitSource>;
   /** ページ内フックが報告した「クリックしたドキュメントからの送信か」（確実） */
   hookOrigin?: boolean;
   /** 通信から推定した同じ判定（フックで見えなかった送信用） */
   netOrigin?: boolean;
+}
+
+/**
+ * 本文が読めなかった送信（null）を、同じURLで本文が読めた送信にまとめる。
+ * Blob の本文は経路によって片方でしか読めない（route を通らない通信は postData が null、
+ * ページ内フックは FormData を読まない）ので、本文の有無だけ違う同じ送信が別々に残り、
+ * 「通信に出ていない」の誤検知やイベントの二重計上になるのを防ぐ。URLには連番(_s)が入るので同じURL＝同じ送信
+ */
+export function mergeBodilessHits(hits: RawHit[]): RawHit[] {
+  const withBody = new Map<string, RawHit>();
+  for (const h of hits) if (h.body !== null && !withBody.has(h.url)) withBody.set(h.url, h);
+  const out: RawHit[] = [];
+  for (const h of hits) {
+    const to = h.body === null ? withBody.get(h.url) : undefined;
+    if (!to) { out.push(h); continue; }
+    for (const src of h.sources) to.sources.add(src);
+    if (h.hookOrigin !== undefined) to.hookOrigin = !!to.hookOrigin || h.hookOrigin;
+    if (to.netOrigin === undefined) to.netOrigin = h.netOrigin;
+    to.t = Math.min(to.t, h.t);
+  }
+  return out;
 }
 
 const MARK_COLOR = '#e6194b';
@@ -499,7 +520,8 @@ export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target
   // GA4は同じイベントを複数の宛先（analytics.google.com と stats.g.doubleclick.net 等）に送ることがある。
   // 測定ID・連番(_s)・内容が同じものは1件にまとめる
   const byKey = new Map<string, ObservedEvent>();
-  for (const h of [...s.state.hits.values()].sort((a, b) => a.t - b.t)) {
+  const hits = mergeBodilessHits([...s.state.hits.values()]);
+  for (const h of [...hits].sort((a, b) => a.t - b.t)) {
     let parsed: ReturnType<typeof parseCollect> = [];
     try { parsed = parseCollect(h.url, h.body); } catch { /* 1件の不正な送信で全体を落とさない */ }
     for (const { hitSeq, ...ev } of parsed) {
@@ -517,7 +539,7 @@ export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target
       events.push(oe);
     }
   }
-  const rawHits = [...s.state.hits.values()].map((h) => ({ url: h.url, body: h.body, t: h.t, sources: [...h.sources].sort() }));
+  const rawHits = hits.map((h) => ({ url: h.url, body: h.body, t: h.t, sources: [...h.sources].sort() }));
   return { mode, error, rawHits, navigations: s.state.navigations, events, dataLayer: s.state.dataLayer,
     ...(s.state.clickHit ? { clickHit: s.state.clickHit } : {}),
     ...(s.state.blockedCount ? { blockedRequests: s.state.blocked, blockedCount: s.state.blockedCount } : {}) };

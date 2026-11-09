@@ -6,9 +6,13 @@
 /**
  * ページ読み込み前に仕込むスクリプト。
  *  - sendBeacon / fetch / XHR / 画像ピクセルによるGA4送信を「送信を呼んだ瞬間」に通知する
+ *    （本文が Blob・Request のときは読み終えてから通知する）
  *    （ネットワーク監視の取りこぼしに備えた二重化。ページが閉じかけていても呼び出し自体は捕まる）
  *  - dataLayer.push をフックして gtm.click 等を通知する（GTMが push を差し替えても追従する）
  */
+/** ページ内フックが読む本文の上限（runner の受け取り上限と同じ。超えたものは読まずに null） */
+const MAX_BODY = 64 * 1024;
+
 export function initScript(opts: { patterns: string[]; dataLayerName: string }): string {
   return `(() => {
   if (window.__gaAuditInstalled) return;
@@ -20,33 +24,58 @@ export function initScript(opts: { patterns: string[]; dataLayerName: string }):
   const patterns = ${JSON.stringify(opts.patterns)}.map((s) => new RegExp(s));
   const toAbs = (u) => { try { return new URL(String(u), location.href).href; } catch (e) { return null; } };
   const isCollect = (u) => { const a = toAbs(u); if (!a) return false; const p = new URL(a).pathname; return patterns.some((r) => r.test(p)); };
-  const bodyStr = (b) => (typeof b === 'string' ? b : b instanceof URLSearchParams ? b.toString() : null);
+  // 本文は通信側（Playwright の postData）と同じ文字列にそろえる。同じ送信を両経路で見たときに1件にまとめるため。
+  // 文字列・URLSearchParams・バイト列はその場で、Blob・Request は非同期で読む。FormData など読めないものは null
+  const MAX_BODY = ${MAX_BODY};
+  const decode = (b) => { try { return new TextDecoder().decode(b); } catch (e) { return null; } };
+  const readBody = (b, done) => {
+    try {
+      if (b == null) return done(null);
+      if (typeof b === 'string') return done(b);
+      if (b instanceof URLSearchParams) return done(b.toString());
+      if (b instanceof ArrayBuffer || ArrayBuffer.isView(b)) return done(b.byteLength > MAX_BODY ? null : decode(b));
+      if (typeof Blob !== 'undefined' && b instanceof Blob) {
+        if (b.size > MAX_BODY) return done(null);
+        return b.text().then(done, () => done(null));
+      }
+      if (typeof Request !== 'undefined' && b instanceof Request) return b.text().then((t) => done(t.length > MAX_BODY ? null : t), () => done(null));
+    } catch (e) {}
+    done(null);
+  };
+  const hit = (via, url, b) => readBody(b, (body) => report({ kind: 'hit', via, url, body }));
 
   if (navigator.sendBeacon) {
     const orig = navigator.sendBeacon.bind(navigator);
     navigator.sendBeacon = function (url, data) {
-      if (isCollect(url)) report({ kind: 'hit', via: 'sendBeacon', url: toAbs(url), body: bodyStr(data) });
+      try { if (isCollect(url)) hit('sendBeacon', toAbs(url), data); } catch (e) {}
       return orig(url, data);
     };
   }
   const origFetch = window.fetch;
   window.fetch = function (input, init) {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input && input.url;
-    if (url && isCollect(url)) report({ kind: 'hit', via: 'fetch', url: toAbs(url), body: bodyStr(init && init.body) });
+    try {
+      const isReq = typeof Request !== 'undefined' && input instanceof Request;
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input && input.url;
+      if (url && isCollect(url)) {
+        // init.body が無ければ Request の本文。fetch が本文を読み切る前に複製しておく
+        const hasInit = init && init.body != null;
+        hit('fetch', toAbs(url), hasInit ? init.body : isReq && !input.bodyUsed ? input.clone() : null);
+      }
+    } catch (e) {}
     return origFetch.apply(this, arguments);
   };
   const xOpen = XMLHttpRequest.prototype.open;
   const xSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function (m, u) { this.__gaAuditUrl = u; return xOpen.apply(this, arguments); };
   XMLHttpRequest.prototype.send = function (b) {
-    if (this.__gaAuditUrl && isCollect(this.__gaAuditUrl)) report({ kind: 'hit', via: 'xhr', url: toAbs(this.__gaAuditUrl), body: bodyStr(b) });
+    try { if (this.__gaAuditUrl && isCollect(this.__gaAuditUrl)) hit('xhr', toAbs(this.__gaAuditUrl), b); } catch (e) {}
     return xSend.apply(this, arguments);
   };
   const srcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
   if (srcDesc && srcDesc.set) {
     Object.defineProperty(HTMLImageElement.prototype, 'src', {
       ...srcDesc,
-      set(v) { if (isCollect(v)) report({ kind: 'hit', via: 'img', url: toAbs(v), body: null }); return srcDesc.set.call(this, v); },
+      set(v) { try { if (isCollect(v)) report({ kind: 'hit', via: 'img', url: toAbs(v), body: null }); } catch (e) {} return srcDesc.set.call(this, v); },
     });
   }
 
