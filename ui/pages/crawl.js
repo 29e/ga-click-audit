@@ -28,6 +28,9 @@ export async function crawlListPage(root, { projectId: fromProjectId, groupId: f
     ignoreQuery: h('input', { type: 'checkbox' }),
     concurrency: num(2, 1, 6),
     delay: num(300, 0, 10000, 100),
+    loginCheck: h('input', { type: 'text', placeholder: '例: .user-name' }),
+    loginUrlPattern: h('input', { type: 'text', placeholder: '例: /login' }),
+    loginUrl: h('input', { type: 'url', placeholder: '省略時は開始URL' }),
   };
   const projOf = (id) => projects.find((p) => p.id === id);
   let lastAutoUrl = '';
@@ -41,9 +44,82 @@ export async function crawlListPage(root, { projectId: fromProjectId, groupId: f
       p.config.auth && p.config.auth.basic ? '・Basic認証' : '',
       p.session ? '・保存したログイン状態' : '',
       p.config.network && p.config.network.allowHosts && p.config.network.allowHosts.length ? '・通信を許可するホスト' : '',
-      '・クリック対象のセレクタ。ログインが必要なページも、ログイン状態を保存した設定から巡回すると集められます')] : []));
+      '・クリック対象のセレクタ')] : []));
     inherit.style.display = p ? '' : 'none';
+    // ログインの設定は、まだ手で変えていなければ引き継ぐ設定のものに入れ替える
+    if (!loginTouched) {
+      const l = (p && p.config.login) || {};
+      f.loginCheck.value = l.checkSelector || '';
+      f.loginUrlPattern.value = l.loginUrlPattern || '';
+      f.loginUrl.value = l.url || '';
+    }
+    drawLogin();
   };
+  let loginTouched = false;
+  for (const k of ['loginCheck', 'loginUrlPattern', 'loginUrl']) f[k].addEventListener('input', () => { loginTouched = true; });
+
+  // ---- ログイン（この巡回のために保存するログイン状態） ----
+  /** { id, capturing, session } 。null ならこの画面ではまだログインしていない */
+  let login = null;
+  const loginBox = h('div');
+  const loginBody = () => ({ url: f.loginUrl.value.trim(), checkSelector: f.loginCheck.value.trim(), loginUrlPattern: f.loginUrlPattern.value.trim() });
+  const sessionLine = (s) => h('div', { class: 'small muted' }, `${fmtDate(s.savedAt, true)} 保存（${DEVICE[s.device] || s.device}） ・ Cookie ${s.cookies}件 ・ ${s.domains.join(', ') || 'ドメインなし'}`);
+  async function startLogin() {
+    if (!validate()) { toast('先に開始URLなどを直してください', 'error'); return; }
+    try {
+      if (login) await api('DELETE', `/api/crawl-logins/${login.id}`).catch(() => {});
+      login = await api('POST', '/api/crawl-logins', { url: f.url.value.trim(), projectId: f.project.value || undefined, login: loginBody() });
+    } catch (e) { toast(e.message, 'error'); login = null; }
+    drawLogin();
+  }
+  async function loginAct(path, method = 'POST', msg) {
+    try {
+      const r = await api(method, `/api/crawl-logins/${login.id}${path}`, method === 'POST' ? {} : undefined);
+      login = r.dropped || method === 'DELETE' ? null : r;
+      if (msg) toast(msg);
+    } catch (e) { toast(e.message, 'error'); if (/見つかりません/.test(e.message)) login = null; }
+    drawLogin();
+  }
+  function drawLogin() {
+    const inherited = projOf(f.project.value);
+    if (login && login.capturing) {
+      loginBox.replaceChildren(h('div', { class: 'info' }, icon('key'), h('div', {},
+        h('b', {}, 'ログイン用のブラウザを開きました'),
+        h('ol', { style: 'margin:6px 0 10px;padding-left:20px' },
+          h('li', {}, '開いたブラウザで、いつもどおりログインする（2段階認証もそのまま）'),
+          h('li', {}, 'ログイン後の画面が出たら、下の「保存」を押す')),
+        h('div', { class: 'small muted' }, 'ウィンドウを閉じてしまっても保存できます。30分で自動的に閉じます。'),
+        h('div', { class: 'row', style: 'margin-top:10px' },
+          h('button', { class: 'btn primary', onclick: () => loginAct('/save', 'POST', 'ログイン状態を保存しました') }, icon('check'), '保存'),
+          h('button', { class: 'btn', onclick: () => loginAct('/cancel', 'POST', 'キャンセルしました') }, 'キャンセル')))));
+      return;
+    }
+    const btn = (label) => h('button', { class: 'btn', onclick: startLogin }, icon('key'), label);
+    if (login && login.session) {
+      loginBox.replaceChildren(h('div', { class: 'info' }, icon('key'), h('div', { style: 'flex:1' },
+        h('b', {}, 'この巡回のためにログイン状態を保存しました'),
+        sessionLine(login.session),
+        h('div', { class: 'small muted' }, '巡回に使い、結果から作る監査の設定にも写します。'),
+        h('div', { class: 'row', style: 'margin-top:10px' },
+          btn('ログインし直して保存'),
+          h('button', { class: 'btn ghost danger', onclick: () => loginAct('', 'DELETE', '削除しました') }, icon('trash'), '削除')))));
+      return;
+    }
+    loginBox.replaceChildren(
+      inherited && inherited.session
+        ? h('div', { class: 'info' }, icon('key'), h('div', {}, h('b', {}, `「${inherited.name}」に保存したログイン状態を使います`), sessionLine(inherited.session)))
+        : h('div', { class: 'small muted' }, 'ログイン状態はありません。ログインしないと見られないページは集まりません（ログイン不要のサイトならこのままで大丈夫です）。'),
+      h('div', { class: 'row', style: 'margin-top:10px' }, btn(inherited && inherited.session ? '別にログインして保存' : 'ブラウザでログインして保存')));
+  }
+  // ログイン中は、ブラウザが閉じられたり時間切れになったりしていないか見る
+  every(3000, async () => {
+    if (!login || !login.capturing) return;
+    try { login = await api('GET', `/api/crawl-logins/${login.id}`); } catch { login = null; }
+    if (!login || !login.capturing) drawLogin();
+  });
+  // 巡回を始めずに離れたら、開いたブラウザと保存したログイン状態を捨てる
+  onLeave(() => { if (login && !started) api('DELETE', `/api/crawl-logins/${login.id}`).catch(() => {}); });
+  let started = false;
   const inherit = h('div', { class: 'info', style: 'display:none;margin-bottom:12px' });
   f.project.addEventListener('change', syncProject);
 
@@ -57,24 +133,32 @@ export async function crawlListPage(root, { projectId: fromProjectId, groupId: f
       const bad = lines(t.value).find((s) => !validRe(s));
       err(t, bad ? `正規表現として読めません: ${bad}` : '');
     }
+    const lp = f.loginUrlPattern.value.trim();
+    err(f.loginUrlPattern, lp && !validRe(lp) ? '正規表現として読めません' : '');
+    const lu = f.loginUrl.value.trim();
+    err(f.loginUrl, lu && !/^https?:\/\/[^/\s]+/.test(lu) ? 'http:// か https:// で始まるURLを入れてください' : '');
     return ok;
   };
 
   const startBtn = h('button', { class: 'btn primary lg' }, icon('search'), '巡回を始める');
   startBtn.addEventListener('click', async () => {
     if (!validate()) { toast('入力を確かめてください', 'error'); return; }
+    if (login && login.capturing) { toast('ログイン用のブラウザでログインし、「保存」を押してから巡回してください', 'error'); return; }
     startBtn.disabled = true;
     try {
       const m = await api('POST', '/api/crawls', {
         url: f.url.value.trim(),
         projectId: f.project.value || undefined,
         groupId: f.group.value || undefined,
+        login: loginBody(),
+        loginId: login && login.session ? login.id : undefined,
         options: {
           maxPages: Number(f.maxPages.value), maxDepth: Number(f.maxDepth.value), samplesPerPattern: Number(f.samples.value),
           minVariants: Number(f.minVariants.value), include: lines(f.include.value), exclude: lines(f.exclude.value),
           sitemap: f.sitemap.checked, ignoreQuery: f.ignoreQuery.checked, concurrency: Number(f.concurrency.value), delayMs: Number(f.delay.value),
         },
       });
+      started = true;
       toast('巡回を始めました');
       location.hash = `#/crawl/${m.id}`;
     } catch (e) { toast(e.message, 'error'); startBtn.disabled = false; }
@@ -107,7 +191,19 @@ export async function crawlListPage(root, { projectId: fromProjectId, groupId: f
         field('設定を引き継ぐ', f.project, 'Basic認証・ログイン状態・端末を、既存の監査の設定から使います', { badge: '任意' }),
         inherit,
         field('開始URL', f.url, 'このURLと同じホストのページだけをたどります'),
-        field('作った設定を入れるプロジェクト', f.group, '結果から監査の設定を作るとき、このプロジェクトに入れます'),
+        field('作った設定を入れるプロジェクト', f.group, '結果から監査の設定を作るとき、このプロジェクトに入れます'))),
+    h('div', { class: 'card' },
+      h('div', { class: 'card-head' }, h('div', {}, h('h2', {}, 'ログイン'), h('div', { class: 'desc' }, 'ログインしないと見られないページも集めるときだけ'))),
+      h('div', { class: 'card-body' },
+        loginBox,
+        h('div', { class: 'grid-2', style: 'margin-top:16px' },
+          field('ログイン中にだけ出る要素', f.loginCheck, '開始URLを開いたときにこれが無ければ「ログインが切れている」と知らせます（CSSセレクタ）', { badge: '推奨' }),
+          field('ログイン画面のURL', f.loginUrlPattern, 'ここに飛ばされたらログイン切れとして知らせます（正規表現）', { badge: '任意' })),
+        field('ログイン保存時に最初に開くページ', f.loginUrl, null, { badge: '任意' }),
+        h('div', { class: 'small muted' }, icon('lock'), ' ツールはパスワードを保存しません。ログイン後のCookie等だけを、このPCの data/ フォルダに保存します。結果から作る監査の設定にも、このログインの設定と状態を写します'))),
+    h('div', { class: 'card' },
+      h('div', { class: 'card-head' }, h('div', {}, h('h2', {}, '巡回の範囲'))),
+      h('div', { class: 'card-body' },
         h('div', { class: 'grid-2' },
           field('開くページ数の上限', f.maxPages, '大きなサイトでも、同じ形のページは数件だけ開くので、100〜300で足りることが多いです'),
           field('リンクの深さの上限', f.maxDepth, '開始URLから何回リンクをたどるか'),
@@ -156,6 +252,7 @@ export async function crawlPage(root, id) {
           h('span', { class: 'tag' }, DEVICE[c.device || 'pc']),
           c.projectName ? h('span', { class: 'tag' }, icon('key'), `「${c.projectName}」から引き継ぎ`) : null,
           destTag(),
+          c.loginSource ? h('span', { class: 'tag' }, icon('key'), c.loginSource === 'crawl' ? 'ログインして巡回（この巡回で保存）' : 'ログインして巡回（引き継いだ設定の状態）') : null,
           runStatusChip(c.status))),
       h('div', { class: 'head-actions' }, extra, h('a', { class: 'btn', href: '#/crawl' }, icon('chevron', 'flip'), '巡回の一覧')))];
 
@@ -290,7 +387,7 @@ export async function crawlPage(root, id) {
           h('thead', {}, h('tr', {}, h('th', {}, all), h('th', {}, 'パターン'), h('th', { class: 'num nowrap' }, 'ページ'), h('th', {}, '代表のURL'), h('th', { class: 'num nowrap', title: 'クリック対象の数' }, '要素'), h('th', { class: 'nowrap' }, '監査の設定'))),
           tbody)),
         h('div', { class: 'card-body spread' },
-          h('div', { class: 'small muted' }, c.projectName ? `「${c.projectName}」の設定・ホワイトリスト・ログイン状態を写して作ります` : 'URLだけを入れた設定を作ります（あとで設定画面で変えられます）',
+          h('div', { class: 'small muted' }, c.projectName ? `「${c.projectName}」の設定・ホワイトリスト・ログイン状態を写して作ります` : c.loginSource ? 'URLと、巡回に使ったログインの設定・状態を入れた設定を作ります（ほかは既定値）' : 'URLだけを入れた設定を作ります（あとで設定画面で変えられます）',
             `。入れる先: ${destName()}`),
           createBtn)),
       h('details', { class: 'card' }, h('summary', { class: 'card-body small muted', style: 'cursor:pointer' }, 'ログ'), h('div', { class: 'card-body' }, logBox()))];

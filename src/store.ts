@@ -10,7 +10,7 @@ import { mkdir, readFile, readdir, rm, writeFile, rename } from 'node:fs/promise
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AuditConfig, StorageState, Whitelist } from './config.js';
+import type { AuditConfig, LoginConfig, StorageState, Whitelist } from './config.js';
 import type { AuditSummary } from './audit.js';
 import type { DeviceChoice } from './devices.js';
 import type { CrawlOptions, CrawlResult } from './crawl.js';
@@ -159,6 +159,10 @@ export interface CrawlMeta {
   error?: string;
   options: CrawlOptions;
   device?: DeviceChoice;
+  /** 巡回画面で入れたログインの設定（null = 空にした。undefined = 古い巡回・指定なし） */
+  login?: LoginConfig | null;
+  /** 使ったログイン状態: crawl = 巡回画面で保存 / project = 引き継いだ設定のもの */
+  loginSource?: 'crawl' | 'project';
   summary?: { patterns: number; discovered: number; visited: number; stoppedBy: CrawlResult['stoppedBy'] };
 }
 
@@ -173,4 +177,7 @@ export async function listCrawls(): Promise<CrawlMeta[]> {
   const metas = (await Promise.all(dirs.map((d) => readJson<CrawlMeta>(path.join(CRAWLS, d, 'meta.json'))))).filter(Boolean) as CrawlMeta[];
   return metas.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
 }
+/** 巡回に使ったログイン状態（Cookie 等）。meta.json と分け、画面には返さない */
+export async function saveCrawlSession(id: string, s: SavedSession) { await writeJson(path.join(crawlDir(id), 'session.json'), s); }
+export const getCrawlSession = (id: string) => readJson<SavedSession>(path.join(crawlDir(id), 'session.json'));
 export async function deleteCrawl(id: string) { await rm(crawlDir(id), { recursive: true, force: true }); }

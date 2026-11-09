@@ -13,7 +13,7 @@ import type { Browser, BrowserContext } from 'playwright';
 import { AuditCancelled, runAuditWith, type Phase } from './audit.js';
 import { launchBrowser } from './browser.js';
 import { contextBaseOptions, snapshot } from './runner.js';
-import { resolveConfig, type AuditConfig, type Whitelist } from './config.js';
+import { resolveConfig, type AuditConfig, type LoginConfig, type Whitelist } from './config.js';
 import { CrawlCancelled, crawlSite, resolveCrawlOptions, type CrawlOptions, type CrawlResult } from './crawl.js';
 import { matchesPattern } from './url-patterns.js';
 import { filterStorageState } from './session-filter.js';
@@ -26,6 +26,7 @@ import {
   saveProject, saveRunMeta, type Project, type ProjectConfig, type RunMeta,
   deleteGroup, getGroup, listGroups, saveGroup, type Group,
   crawlDir, deleteCrawl, getCrawlMeta, getCrawlResult, listCrawls, saveCrawlMeta, saveCrawlResult, type CrawlMeta,
+  getCrawlSession, saveCrawlSession, type SavedSession,
 } from './store.js';
 import { csvToRows, mergeRows, rowsToCsv, rowsToWhitelist, whitelistToRows, type WhitelistRow } from './whitelist-rows.js';
 import { rm } from 'node:fs/promises';
@@ -148,7 +149,7 @@ function configForUrl(base: Project | null, url: string): { config: AuditConfig;
   return { config, droppedAuth };
 }
 
-async function startCrawl(b: { url?: string; projectId?: string; groupId?: string; options?: Partial<CrawlOptions> }): Promise<CrawlMeta> {
+async function startCrawl(b: { url?: string; projectId?: string; groupId?: string; options?: Partial<CrawlOptions>; login?: LoginConfig; loginId?: string }): Promise<CrawlMeta> {
   if (busy()) throw new HttpError(409, '別の監査（または対象の確認・サイトの巡回）を実行中です。終わるか中止してから実行してください');
   const base = b.projectId ? await getProject(b.projectId) : null;
   if (b.projectId && !base) throw new HttpError(404, '引き継ぐ設定が見つかりません');
@@ -156,17 +157,32 @@ async function startCrawl(b: { url?: string; projectId?: string; groupId?: strin
   const url = String(b.url ?? '').trim() || base?.config.url || '';
   if (!url) throw new HttpError(400, '開始URLを入れてください');
   const { config, droppedAuth } = configForUrl(base, url);
+  config.login = loginFrom(b.login, base);
+  // 巡回画面で保存したログイン状態があれば、引き継ぐ設定のものより優先する
+  let session: SavedSession | undefined = base?.session;
+  if (b.loginId) {
+    const l = crawlLogins.get(String(b.loginId));
+    if (!l?.session) throw new HttpError(400, '巡回画面で保存したログイン状態が見つかりません（2時間で消えます。サーバーを起動し直したときも消えます）。もう一度ログインして保存してください');
+    session = l.session;
+  }
+  config.storageState = session?.storageState;
   let options: CrawlOptions;
   try { options = resolveCrawlOptions(b.options ?? {}); } catch (e: any) { throw new HttpError(400, e.message); }
   const meta: CrawlMeta = {
     id: newId(), url: config.url, projectId: base?.id, projectName: base?.name, groupId, startedAt: new Date().toISOString(),
     status: 'running', options, device: config.device,
+    login: b.login ? (config.login ?? null) : undefined, loginSource: b.loginId ? 'crawl' : session ? 'project' : undefined,
   };
   await saveCrawlMeta(meta);
+  // 結果から作る設定にも写すので、巡回の結果フォルダに残す（画面には返さない）
+  if (session) await saveCrawlSession(meta.id, session);
+  if (b.loginId) await dropCrawlLogin(String(b.loginId));
   const l: CrawlLive = { done: 0, total: options.maxPages, discovered: 0, log: [], ctrl: new AbortController() };
   crawlLive.set(meta.id, l);
   const log = (m: string) => { l.log.push(`${new Date().toLocaleTimeString('ja-JP')} ${m}`); if (l.log.length > 500) l.log.shift(); };
   if (droppedAuth) log('Basic認証の送信先が開始URLと違うので、認証情報は使いません');
+  if (session) log(`ログイン状態: ${b.loginId ? 'この巡回のために保存したもの' : `「${base?.name}」に保存したもの`}（${new Date(session.savedAt).toLocaleString('ja-JP')} 保存）`);
+  if (session && session.device !== config.device) log(`ログイン状態を保存した端末（${session.device}）と巡回の端末（${config.device}）が違います。サイトによってはログインが切れます`);
   (async () => {
     let browser: Browser | undefined;
     try {
@@ -223,6 +239,8 @@ async function projectsFromCrawl(meta: CrawlMeta, r: CrawlResult, picked: string
   const groupId = (meta.groupId && (await getGroup(meta.groupId)) ? meta.groupId : undefined)
     ?? (base?.groupId && (await getGroup(base.groupId)) ? base.groupId : undefined);
   const host = (() => { try { return new URL(r.startUrl).host; } catch { return ''; } })();
+  // 巡回に使ったログイン状態（巡回画面で保存したもの・引き継いだ設定のもの）。古い巡回には無いので引き継ぐ設定のものを使う
+  const session = (await getCrawlSession(meta.id)) ?? base?.session;
   const created: { id: string; name: string; url: string }[] = [];
   const notes: string[] = [];
   for (const key of picked) {
@@ -231,6 +249,8 @@ async function projectsFromCrawl(meta: CrawlMeta, r: CrawlResult, picked: string
     const now = new Date().toISOString();
     const config: ProjectConfig = base ? structuredClone(base.config) : {};
     config.url = pat.representative;
+    // 巡回画面で入れたログインの設定（空にしたときは null）で上書きする
+    if (meta.login !== undefined) { if (meta.login) config.login = meta.login; else delete config.login; }
     const basic = config.auth?.basic;
     if (basic && base) {
       const dest = (() => { try { return new URL(basic.origin || base.config.url || '').origin; } catch { return null; } })();
@@ -244,7 +264,7 @@ async function projectsFromCrawl(meta: CrawlMeta, r: CrawlResult, picked: string
       ...(groupId ? { groupId } : {}),
       config,
       whitelist: base?.whitelist ? structuredClone(base.whitelist) : null,
-      ...(base?.session ? { session: structuredClone(base.session) } : {}),
+      ...(session ? { session: structuredClone(session) } : {}),
       createdAt: now, updatedAt: now,
     };
     await saveProject(pr);
@@ -278,8 +298,12 @@ async function stopCapture(id: string) {
 }
 
 async function startCapture(pr: Project) {
-  if (captures.has(pr.id)) throw new HttpError(409, 'すでにログイン用のブラウザを開いています');
-  const config = resolveConfig(pr.config);
+  await openCapture(pr.id, resolveConfig(pr.config));
+}
+
+/** ログイン用のブラウザを開く。key は設定のID、または巡回画面用の `crawl-<id>` */
+async function openCapture(key: string, config: AuditConfig) {
+  if (captures.has(key)) throw new HttpError(409, 'すでにログイン用のブラウザを開いています');
   // 本人が操作するので画面付き。テスト時だけ環境変数で画面なしにできる
   const { browser } = await launchBrowser(config.browser, !!process.env.GA_AUDIT_CAPTURE_HEADLESS);
   // 毎回まっさらな状態からログインしてもらう
@@ -292,26 +316,72 @@ async function startCapture(pr: Project) {
   const c: Capture = {
     browser, ctx, device: config.device, closed: false,
     // 放置されたら30分で閉じる
-    timer: setTimeout(() => { stopCapture(pr.id); }, 30 * 60_000),
+    timer: setTimeout(() => { stopCapture(key); }, 30 * 60_000),
   };
-  browser.on('disconnected', () => { c.closed = true; captures.delete(pr.id); clearTimeout(c.timer); });
-  captures.set(pr.id, c);
+  browser.on('disconnected', () => { c.closed = true; captures.delete(key); clearTimeout(c.timer); });
+  captures.set(key, c);
   const page = await ctx.newPage();
   page.goto(config.login?.url || config.url).catch(() => { /* 開けなくても本人がURLを入れ直せる */ });
 }
 
 async function saveCapture(pr: Project) {
-  const c = captures.get(pr.id);
-  if (!c || c.closed) throw new HttpError(409, 'ログイン用のブラウザが開いていません（閉じられたか時間切れです）。もう一度「ブラウザでログインして保存」から始めてください');
-  // ウィンドウを閉じていてもコンテキストが生きていれば保存できる
-  const config = resolveConfig(pr.config);
-  const hostOf = (u?: string) => { try { return u ? new URL(u).hostname : ''; } catch { return ''; } };
-  const hosts = [hostOf(config.url), hostOf(config.login?.url), ...(config.network.allowHosts ?? [])];
-  const { state: storageState, dropped } = filterStorageState(await c.ctx.storageState(), hosts);
-  pr.session = { storageState, savedAt: new Date().toISOString(), device: c.device, dropped };
+  pr.session = await takeCapture(pr.id, resolveConfig(pr.config));
   pr.updatedAt = new Date().toISOString();
   await saveProject(pr);
   await stopCapture(pr.id);
+}
+
+/** 開いているログイン用のブラウザから、対象サイトの Cookie・localStorage だけを取り出す */
+async function takeCapture(key: string, config: AuditConfig): Promise<SavedSession> {
+  const c = captures.get(key);
+  if (!c || c.closed) throw new HttpError(409, 'ログイン用のブラウザが開いていません（閉じられたか時間切れです）。もう一度「ブラウザでログインして保存」から始めてください');
+  // ウィンドウを閉じていてもコンテキストが生きていれば保存できる
+  const hostOf = (u?: string) => { try { return u ? new URL(u).hostname : ''; } catch { return ''; } };
+  const hosts = [hostOf(config.url), hostOf(config.login?.url), ...(config.network.allowHosts ?? [])];
+  const { state: storageState, dropped } = filterStorageState(await c.ctx.storageState(), hosts);
+  return { storageState, savedAt: new Date().toISOString(), device: c.device, dropped };
+}
+
+// ---------------- 巡回画面でのログイン（巡回を始める前に保存しておき、巡回と作る設定に使う） ----------------
+
+interface CrawlLogin { config: AuditConfig; session?: SavedSession; timer: NodeJS.Timeout }
+/** 巡回を始めるまでの間だけメモリに置く（2時間で捨てる）。巡回を始めると巡回の結果フォルダに保存する */
+const crawlLogins = new Map<string, CrawlLogin>();
+const CRAWL_LOGIN_TTL = 2 * 60 * 60_000;
+
+async function startCrawlLogin(b: { url?: string; projectId?: string; login?: LoginConfig }) {
+  const base = b.projectId ? await getProject(b.projectId) : null;
+  if (b.projectId && !base) throw new HttpError(404, '引き継ぐ設定が見つかりません');
+  const url = String(b.url ?? '').trim() || base?.config.url || '';
+  if (!url) throw new HttpError(400, '先に開始URLを入れてください');
+  const { config } = configForUrl(base, url);
+  config.login = loginFrom(b.login, base);
+  config.storageState = undefined;
+  const id = newId();
+  const l: CrawlLogin = { config, timer: setTimeout(() => dropCrawlLogin(id), CRAWL_LOGIN_TTL) };
+  crawlLogins.set(id, l);
+  try { await openCapture(`crawl-${id}`, config); } catch (e: any) { await dropCrawlLogin(id); throw e instanceof HttpError ? e : new HttpError(400, String(e?.message ?? e).split('\n')[0]); }
+  return crawlLoginInfo(id);
+}
+async function dropCrawlLogin(id: string) {
+  const l = crawlLogins.get(id);
+  if (l) clearTimeout(l.timer);
+  crawlLogins.delete(id);
+  await stopCapture(`crawl-${id}`);
+}
+const crawlLoginInfo = (id: string) => {
+  const l = crawlLogins.get(id);
+  return { id, capturing: captures.has(`crawl-${id}`), session: l?.session ? sessionInfo({ session: l.session } as Project) : null };
+};
+
+/** 画面から来たログインの設定（空欄は省く）。無ければ引き継ぐ設定のもの */
+function loginFrom(login: LoginConfig | undefined, base: Project | null): LoginConfig | undefined {
+  if (!login) return base?.config.login;
+  const pick = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 2048) : undefined);
+  const out: LoginConfig = { url: pick(login.url), checkSelector: pick(login.checkSelector), loginUrlPattern: pick(login.loginUrlPattern) };
+  if (out.url && !/^https?:\/\//.test(out.url)) throw new HttpError(400, 'ログイン保存時に最初に開くページは http:// か https:// で始めてください');
+  if (out.loginUrlPattern) { try { new RegExp(out.loginUrlPattern); } catch { throw new HttpError(400, `「ログイン画面のURL」の正規表現が正しくありません: ${out.loginUrlPattern}`); } }
+  return out.url || out.checkSelector || out.loginUrlPattern ? out : undefined;
 }
 
 // ---------------- プロジェクト（パスワードは画面に返さない） ----------------
@@ -613,9 +683,30 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     return send(res, 200, { dataDir: DATA_DIR, running: meta ? withLive(meta) : null, crawling: cmeta ? withCrawlLive(cmeta) : null, platform: process.platform });
   }
 
+  if (p === '/api/crawl-logins' && m === 'POST') {
+    const b = await body<{ url?: string; projectId?: string; login?: LoginConfig }>(req);
+    return send(res, 201, await startCrawlLogin(b));
+  }
+  if ((mm = p.match(/^\/api\/crawl-logins\/([a-f0-9]+)(?:\/(save|cancel))?$/))) {
+    const l = crawlLogins.get(mm[1]);
+    if (!l) throw new HttpError(404, 'ログインの手続きが見つかりません（2時間で消えます）。もう一度「ブラウザでログインして保存」から始めてください');
+    const key = `crawl-${mm[1]}`;
+    if (!mm[2] && m === 'GET') return send(res, 200, crawlLoginInfo(mm[1]));
+    if (!mm[2] && m === 'DELETE') { await dropCrawlLogin(mm[1]); return send(res, 200, { ok: true }); }
+    if (mm[2] === 'save' && m === 'POST') {
+      l.session = await takeCapture(key, l.config);
+      await stopCapture(key);
+      return send(res, 200, crawlLoginInfo(mm[1]));
+    }
+    if (mm[2] === 'cancel' && m === 'POST') {
+      await stopCapture(key);
+      if (!l.session) await dropCrawlLogin(mm[1]);
+      return send(res, 200, { ...crawlLoginInfo(mm[1]), dropped: !l.session });
+    }
+  }
   if (p === '/api/crawls' && m === 'GET') return send(res, 200, (await listCrawls()).map(withCrawlLive));
   if (p === '/api/crawls' && m === 'POST') {
-    const b = await body<{ url?: string; projectId?: string; groupId?: string; options?: Partial<CrawlOptions> }>(req);
+    const b = await body<{ url?: string; projectId?: string; groupId?: string; options?: Partial<CrawlOptions>; login?: LoginConfig; loginId?: string }>(req);
     return send(res, 201, await startCrawl(b));
   }
   if ((mm = p.match(/^\/api\/crawls\/([a-f0-9]+)$/))) {

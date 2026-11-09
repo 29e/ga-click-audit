@@ -306,7 +306,7 @@ export async function crawlSite(browser: Browser, cfg: AuditConfig, rawOpts: Par
         if (type && !/html/i.test(type)) { e.error = `ページではありません（${type.split(';')[0]}）`; return; }
         e.html = true;
         if (cfg.login?.loginUrlPattern) {
-          try { if (regexTest(cfg.login.loginUrlPattern, page.url().slice(0, 2048))) warnings.push(`ログイン画面に移動しました: ${e.url}（ログインが必要なページはログイン状態を保存した設定から巡回してください）`); } catch { /* 読めないパターンは監査側で知らせる */ }
+          try { if (regexTest(cfg.login.loginUrlPattern, page.url().slice(0, 2048))) warnings.push(`ログイン画面に移動しました: ${e.url}（ログインが必要なページは、巡回画面の「ログイン」でログイン状態を保存してから巡回してください）`); } catch { /* 読めないパターンは監査側で知らせる */ }
         }
         let data: { links: string[]; title: string; targets: number; fingerprint: string[] } | undefined;
         for (let i = 0; i < 2 && !data; i++) {

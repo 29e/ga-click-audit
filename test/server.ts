@@ -12,7 +12,7 @@ const PORT = 4799;
 const B = `http://127.0.0.1:${PORT}`;
 const TOKEN = 'test-token-0123456789abcdefghijklmnopqrstuvwxyz';
 const child = spawn(process.execPath, ['--import', 'tsx', path.join(root, 'src', 'server.ts')], {
-  cwd: root, env: { ...process.env, PORT: String(PORT), GA_AUDIT_DATA: data, GA_AUDIT_NO_OPEN: '1', GA_AUDIT_TOKEN: TOKEN }, stdio: ['ignore', 'pipe', 'pipe'],
+  cwd: root, env: { ...process.env, PORT: String(PORT), GA_AUDIT_DATA: data, GA_AUDIT_NO_OPEN: '1', GA_AUDIT_TOKEN: TOKEN, GA_AUDIT_CAPTURE_HEADLESS: '1' }, stdio: ['ignore', 'pipe', 'pipe'],
 });
 // 以降の fetch は起動トークンの Cookie つき（L4）。トークンなしの確認は rawFetch で行う
 const rawFetch = globalThis.fetch;
@@ -253,6 +253,44 @@ try {
       await new Promise((r) => setTimeout(r, 500));
     }
     assert.ok(c.log.some((l: string) => l.includes('認証情報は使いません')), c.log.join('\n'));
+  });
+  await test('巡回画面でログイン: 保存したログイン状態で会員ページを巡回し、作る設定にもログインの設定と状態を写す', async () => {
+    const post = (u: string, b: unknown) => fetch(`${B}${u}`, { method: 'POST', headers: json, body: JSON.stringify(b) });
+    const login = { url: `${B}/demo-site/login.html?auto=1`, checkSelector: '.user-name', loginUrlPattern: 'login\\.html' };
+    assert.equal((await post('/api/crawl-logins', { login })).status, 400); // 開始URLが無い
+    assert.equal((await post('/api/crawl-logins', { url: `${B}/demo-site/member.html`, login: { loginUrlPattern: '(' } })).status, 400);
+    const l0 = await (await post('/api/crawl-logins', { url: `${B}/demo-site/member.html`, login })).json();
+    assert.equal(l0.capturing, true);
+    await new Promise((r) => setTimeout(r, 1500)); // login.html?auto=1 が Cookie を入れて会員ページへ移る
+    const l1 = await (await post(`/api/crawl-logins/${l0.id}/save`, {})).json();
+    assert.equal(l1.capturing, false);
+    assert.ok(l1.session && l1.session.cookies >= 1, JSON.stringify(l1));
+    assert.equal(JSON.stringify(l1).includes('demo_login'), false, 'Cookie の中身は画面に返さない');
+    assert.equal((await post('/api/crawls', { url: `${B}/demo-site/member.html`, loginId: 'abcdef123456', options: { maxPages: 1 } })).status, 400);
+    const c0 = await (await post('/api/crawls', { url: `${B}/demo-site/member.html`, login, loginId: l0.id, options: { maxPages: 3, delayMs: 0, sitemap: false, ignoreQuery: true } })).json();
+    let c: any;
+    for (let i = 0; i < 240; i++) {
+      c = await (await fetch(`${B}/api/crawls/${c0.id}`)).json();
+      if (c.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert.equal(c.status, 'done', c.error);
+    assert.equal(c.loginSource, 'crawl');
+    assert.ok(c.log.some((x: string) => x.includes('この巡回のために保存したもの')), c.log.join('\n'));
+    assert.ok(!c.result.warnings.some((w: string) => /ログイン/.test(w)), c.result.warnings.join('\n'));
+    assert.ok(c.result.patterns.some((p: any) => p.pattern === '/demo-site/member.html'), c.result.patterns.map((p: any) => p.pattern).join(' '));
+    // 巡回を始めたら、手続きはメモリから消える（ログイン状態は巡回の結果フォルダに残る）
+    assert.equal((await fetch(`${B}/api/crawl-logins/${l0.id}`)).status, 404);
+    const st = await stat(path.join(data, 'crawls', c0.id, 'session.json'));
+    if (process.platform !== 'win32') assert.equal(st.mode & 0o777, 0o600);
+    const { created } = await (await post(`/api/crawls/${c0.id}/projects`, { patterns: ['/demo-site/member.html'] })).json();
+    const raw = JSON.parse(await readFile(path.join(data, 'projects', `${created[0].id}.json`), 'utf8'));
+    assert.equal(raw.config.login.checkSelector, '.user-name');
+    assert.ok(raw.session.storageState.cookies.some((x: any) => x.name === 'demo_login'));
+    // 途中でやめた手続きは消せる
+    const l2 = await (await post('/api/crawl-logins', { url: `${B}/demo-site/member.html` })).json();
+    assert.equal((await post(`/api/crawl-logins/${l2.id}/cancel`, {})).status, 200);
+    assert.equal((await fetch(`${B}/api/crawl-logins/${l2.id}`)).status, 404);
   });
   await test('プロジェクト: 作る・名前を変える・設定を移す・ホストごとにまとめる・消しても設定は未分類に残る', async () => {
     const post = (u: string, b: unknown) => fetch(`${B}${u}`, { method: 'POST', headers: json, body: JSON.stringify(b) });
