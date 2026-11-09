@@ -118,11 +118,27 @@ try {
     assert.equal(byText['もっと見る'], 'duplicate');
     assert.equal(byText['閉じる'], 'no_hit_gtm_click');
   });
-  await test('Excel: 4シートで、要素・判定・パラメータ・問題が入る（画像つきも作れる）', async () => {
+  await test('Excel: Claudeへの指示を先頭に、要素・判定・パラメータ・問題・実行明細・ホワイトリストが入る（画像つきも作れる）', async () => {
     const dir = path.join(out, 'demo');
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.readFile(path.join(dir, 'results.xlsx'));
-    assert.deepEqual(wb.worksheets.map((w) => w.name), ['概要', '要素一覧', 'パラメータ明細', '問題一覧']);
+    assert.deepEqual(wb.worksheets.map((w) => w.name), ['Claudeへの指示', '概要', '要素一覧', 'パラメータ明細', '問題一覧', '実行明細', 'dataLayer', 'ホワイトリスト']);
+    const guideText = wb.getWorksheet('Claudeへの指示')!.getSheetValues().flat().map(String).join('\n');
+    assert.match(guideText, /検証してほしいこと/);
+    assert.match(guideText, /lost_on_navigation/);
+    // 実行明細: 通常・遷移停止の各回が入り、遷移停止の観測が判定の基準になる
+    const rs = wb.getWorksheet('実行明細')!;
+    const rsHead = (rs.getRow(1).values as string[]).filter(Boolean);
+    const rsRows = Array.from({ length: rs.rowCount - 1 }, (_, i) => rs.getRow(i + 2));
+    const rsCol = (name: string) => rsHead.indexOf(name) + 1;
+    assert.ok(rsRows.some((r) => r.getCell(rsCol('モード')).value === '遷移停止' && r.getCell(rsCol('扱い')).value === '判定の基準'));
+    assert.ok(rsRows.some((r) => r.getCell(rsCol('モード')).value === '通常'));
+    // ホワイトリスト: 観測数つき。設定は概要に入る（パスワードは入らない）
+    const wlRows = wb.getWorksheet('ホワイトリスト')!.getSheetValues().flat().map(String);
+    assert.ok(wlRows.includes('click_cta'));
+    const ovText = wb.getWorksheet('概要')!.getSheetValues().flat().map(String).join('\n');
+    assert.match(ovText, /通常モードの回数/);
+    assert.equal(wb.getWorksheet('問題一覧')!.getRow(1).values instanceof Array && (wb.getWorksheet('問題一覧')!.getRow(1).values as string[]).includes('問題コード'), true);
     const el = wb.getWorksheet('要素一覧')!;
     assert.equal(el.rowCount, 1 + 9);
     const head = (el.getRow(1).values as string[]).filter(Boolean);
