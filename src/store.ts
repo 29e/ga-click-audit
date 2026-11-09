@@ -1,6 +1,7 @@
 /**
  * 管理画面のデータ置き場（リポジトリ直下の data/、git管理外）。
- *   data/projects/<id>.json  … 設定・ホワイトリスト
+ *   data/groups/<id>.json    … プロジェクト（監査の設定＝URLをまとめる単位。画面では「プロジェクト」）
+ *   data/projects/<id>.json  … 監査の設定（1URL）・ホワイトリスト。歴史的な理由でコード上は Project と呼ぶ
  *   data/runs/<runId>/       … meta.json / results.json / index.html / whitelist.draft.yml
  *   data/crawls/<crawlId>/   … meta.json / result.json（サイトの巡回とURLパターン）
  * Basic認証のパスワードもここに平文で入るので、data/ は共有しないこと。
@@ -19,6 +20,7 @@ export const DATA_DIR = process.env.GA_AUDIT_DATA ? path.resolve(process.env.GA_
 const PROJECTS = path.join(DATA_DIR, 'projects');
 export const RUNS = path.join(DATA_DIR, 'runs');
 const CRAWLS = path.join(DATA_DIR, 'crawls');
+const GROUPS = path.join(DATA_DIR, 'groups');
 
 export type ProjectConfig = Partial<Omit<AuditConfig, 'whitelist' | 'output' | 'storageState'>>;
 
@@ -32,9 +34,12 @@ export interface SavedSession {
   dropped?: { cookies: number; origins: number };
 }
 
+/** 監査の設定（1URL）。画面では「監査の設定」、まとめる側の Group が画面の「プロジェクト」 */
 export interface Project {
   id: string;
   name: string;
+  /** 属するプロジェクト（Group）。無ければ「未分類」 */
+  groupId?: string;
   config: ProjectConfig;
   /** null = ホワイトリストを使わない（観測のみ） */
   whitelist: Whitelist | null;
@@ -97,6 +102,33 @@ export async function deleteProject(id: string) {
   for (const r of await listRuns(id)) await rm(runDir(r.id), { recursive: true, force: true });
 }
 
+// ---------------- プロジェクト（監査の設定＝URLのまとまり） ----------------
+
+export interface Group {
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export async function listGroups(): Promise<Group[]> {
+  await mkdir(GROUPS, { recursive: true, mode: 0o700 });
+  const files = (await readdir(GROUPS)).filter((f) => f.endsWith('.json'));
+  const out = (await Promise.all(files.map((f) => readJson<Group>(path.join(GROUPS, f))))).filter(Boolean) as Group[];
+  return out.sort((a, b) => a.name.localeCompare(b.name, 'ja'));
+}
+export const getGroup = (id: string) => readJson<Group>(path.join(GROUPS, `${safeId(id)}.json`));
+export async function saveGroup(g: Group) { await writeJson(path.join(GROUPS, `${safeId(g.id)}.json`), g); }
+/** プロジェクトを消す。中の監査の設定は消さずに「未分類」へ戻す */
+export async function deleteGroup(id: string) {
+  for (const p of await listProjects()) {
+    if (p.groupId !== id) continue;
+    delete p.groupId;
+    await saveProject(p);
+  }
+  await rm(path.join(GROUPS, `${safeId(id)}.json`), { force: true });
+}
+
 export const runDir = (runId: string) => path.join(RUNS, safeId(runId));
 export async function saveRunMeta(m: RunMeta) { await writeJson(path.join(runDir(m.id), 'meta.json'), m); }
 export const getRunMeta = (runId: string) => readJson<RunMeta>(path.join(runDir(runId), 'meta.json'));
@@ -119,6 +151,8 @@ export interface CrawlMeta {
   /** 認証・ログイン状態・端末を引き継いだ設定 */
   projectId?: string;
   projectName?: string;
+  /** 結果から作る監査の設定を入れるプロジェクト */
+  groupId?: string;
   startedAt: string;
   finishedAt?: string;
   status: RunStatus;

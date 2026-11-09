@@ -89,6 +89,26 @@ export function confirmDialog({ title, body, ok = 'OK', danger = false }) {
   });
 }
 
+/** 名前などを1つ入れてもらうダイアログ。キャンセルなら null */
+export function promptDialog({ title, body, label, value = '', ok = 'OK', placeholder = '' }) {
+  return new Promise((resolve) => {
+    const input = h('input', { type: 'text', value, placeholder, required: true });
+    const form = h('form', { method: 'dialog' },
+      h('h3', {}, title),
+      body ? h('p', {}, body) : null,
+      field(label, input),
+      h('div', { class: 'dialog-actions' },
+        h('button', { class: 'btn', type: 'button', onclick: () => dlg.close('cancel') }, 'キャンセル'),
+        h('button', { class: 'btn primary', value: 'ok' }, ok)));
+    const dlg = h('dialog', { class: 'dialog' }, form);
+    form.addEventListener('submit', (e) => { if (!input.value.trim()) { e.preventDefault(); setFieldError(input, '入れてください'); input.focus(); } });
+    dlg.addEventListener('close', () => { resolve(dlg.returnValue === 'ok' ? input.value.trim() : null); dlg.remove(); });
+    document.body.append(dlg);
+    dlg.showModal();
+    input.select();
+  });
+}
+
 // ---- 表示用 ----
 export const DEVICE = { pc: 'PC', iphone: 'iPhone', android: 'Android' };
 export const DEVICE_ICON = { pc: 'desktop', iphone: 'phone', android: 'phone' };
@@ -153,10 +173,22 @@ export function setDirtyCheck(fn) { dirtyCheck = fn; onLeave(() => { if (dirtyCh
 export const isDirty = () => !!(dirtyCheck && dirtyCheck());
 
 // ---- 共有の状態（サイドバーと各ページで使う） ----
-export const state = { projects: [], running: null, crawling: null, listeners: new Set() };
+// projects = 監査の設定（1URLずつ）、groups = それをまとめるプロジェクト
+export const state = { projects: [], groups: [], running: null, crawling: null, listeners: new Set() };
 export async function refreshProjects() {
-  try { state.projects = await api('GET', '/api/projects'); } catch { /* 無視 */ }
+  try { [state.projects, state.groups] = await Promise.all([api('GET', '/api/projects'), api('GET', '/api/groups')]); } catch { /* 無視 */ }
   for (const fn of state.listeners) fn();
   return state.projects;
 }
 export function onStateChange(fn) { state.listeners.add(fn); onLeave(() => state.listeners.delete(fn)); }
+
+// ---- 監査の設定の状態・プロジェクト ----
+/** 最後に完了した実行（実行中でも、前の結果で数える） */
+export const lastDone = (p) => [...(p.recentRuns || [])].reverse().find((r) => r.status === 'done' && r.summary);
+/** ng / warn / ok / none（未実行） */
+export function statusOf(p) { const r = lastDone(p); return !r ? 'none' : r.summary.ng ? 'ng' : r.summary.warn ? 'warn' : 'ok'; }
+export const STATUS_ORDER = { ng: 0, warn: 1, none: 2, ok: 3 };
+/** 監査の設定が属するプロジェクト（無い・消えた＝未分類で null） */
+export const groupOf = (p) => (p && p.groupId && state.groups.find((g) => g.id === p.groupId)) || null;
+/** プロジェクトに入っている監査の設定。gid が null なら未分類 */
+export const projectsIn = (gid) => state.projects.filter((p) => (groupOf(p)?.id || null) === gid);

@@ -1,5 +1,5 @@
 // 「設定」タブ（新規作成も兼ねる）
-import { h, icon, api, toast, confirmDialog, field, setFieldError, refreshProjects, DEVICE } from '../lib.js';
+import { h, icon, api, toast, confirmDialog, field, setFieldError, refreshProjects, state, DEVICE } from '../lib.js';
 import { saveBar } from './savebar.js';
 import { sessionPanel } from './session.js';
 import { scenarioEditor } from './scenarios.js';
@@ -9,12 +9,14 @@ const lines = (s) => s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
 const DEFAULT_SELECTOR = 'a, button, [role=button], input[type=submit], input[type=button]';
 const DEFAULT_IGNORE = ['page_view', 'user_engagement', 'session_start', 'first_visit', 'scroll'];
 
-export function settingsTab(root, p) {
+export function settingsTab(root, p, { groupId = null } = {}) {
   const c = (p && p.config) || {};
   const basic = (c.auth && c.auth.basic) || null;
   const num = (v, min, max, step = 1) => h('input', { type: 'number', value: v, min, max, step });
   const f = {
     name: h('input', { type: 'text', value: p ? p.name : '', placeholder: '例: ポータル トップページ' }),
+    group: h('select', {}, h('option', { value: '' }, '未分類'),
+      state.groups.map((g) => h('option', { value: g.id, selected: g.id === groupId ? 'selected' : null }, g.name))),
     url: h('input', { type: 'url', value: c.url || '', placeholder: 'https://example.com/' }),
     device: h('div', { class: 'seg', role: 'radiogroup' }),
     authOn: h('input', { type: 'checkbox', checked: !!basic }),
@@ -74,6 +76,7 @@ export function settingsTab(root, p) {
   });
   const collect = () => ({
     name: f.name.value.trim(),
+    groupId: f.group.value || null,
     config: {
       url: f.url.value.trim(),
       device,
@@ -159,7 +162,9 @@ export function settingsTab(root, p) {
     h('nav', { class: 'form-nav' }, nav.map(([id, l]) => h('a', { href: `#sec-${id}`, onclick: (e) => { e.preventDefault(); document.getElementById(`sec-${id}`).scrollIntoView({ behavior: 'smooth' }); } }, l))),
     h('div', {},
       section('target', '対象ページ', '1つの設定で1ページを監査します',
-        field('設定の名前', f.name, '一覧やサイドバーに出る名前'),
+        h('div', { class: 'grid-2' },
+          field('設定の名前', f.name, 'プロジェクトのURL一覧に出る名前'),
+          field('プロジェクト', f.group, 'この設定を入れるまとまり（サイトや案件ごと）')),
         field('URL', f.url),
         h('div', { class: 'field' }, h('span', { class: 'field-label' }, '端末'), f.device,
           h('small', { class: 'field-hint' }, 'UA・画面サイズ・タッチ操作を切り替えます。iPhone も中身は Chrome のエンジンで、見え方を真似ています。実行するときにその回だけ切り替えることもできます')),
@@ -204,7 +209,7 @@ export function settingsTab(root, p) {
         h('div', {}, h('h2', {}, 'この設定を削除'), h('div', { class: 'small muted' }, '実行履歴・ホワイトリスト・保存したログイン状態もすべて消えます')),
         h('button', { class: 'btn danger', onclick: async () => {
           if (!(await confirmDialog({ title: `「${p.name}」を削除しますか？`, body: '実行履歴・ホワイトリスト・保存したログイン状態もすべて削除されます。元に戻せません。', ok: '削除する', danger: true }))) return;
-          try { await api('DELETE', `/api/projects/${p.id}`); initial = snapshot(); await refreshProjects(); toast('削除しました'); location.hash = '#/'; } catch (e) { toast(e.message, 'error'); }
+          try { await api('DELETE', `/api/projects/${p.id}`); initial = snapshot(); await refreshProjects(); toast('削除しました'); location.hash = groupId ? `#/g/${groupId}` : '#/g/none'; } catch (e) { toast(e.message, 'error'); }
         } }, icon('trash'), '削除'))) : null)));
   drawDevice();
   syncAuth();

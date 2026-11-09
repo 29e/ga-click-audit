@@ -1,34 +1,46 @@
 // 管理画面の入口: 全体の枠（サイドバー・実行中バナー）とページ切り替え
-import { h, icon, api, state, refreshProjects, runCleanups, isDirty, confirmDialog, toast, devOf, DEVICE, PHASES } from './lib.js';
+import { h, icon, api, state, refreshProjects, runCleanups, isDirty, confirmDialog, toast, devOf, DEVICE, PHASES, statusOf, projectsIn, groupOf } from './lib.js';
 import { homePage } from './pages/home.js';
 import { projectPage } from './pages/project.js';
 import { runPage } from './pages/run.js';
 import { crawlListPage, crawlPage } from './pages/crawl.js';
+import { groupPage, newGroup } from './pages/group.js';
 
 const $app = document.getElementById('app');
 const $side = document.getElementById('sidebar');
 const $banner = document.getElementById('running-banner');
 
 // ---------- サイドバー ----------
+// 監査の設定（URL）は多くなるので、サイドバーにはそれをまとめるプロジェクトだけを出す
 function renderSidebar() {
   const hash = location.hash || '#/';
-  const m = hash.match(/^#\/p\/([a-f0-9]+)/);
-  const activeId = m ? m[1] : (state.currentProjectId || null);
+  const gm = hash.match(/^#\/g\/([a-f0-9]+|none)/);
+  const pm = hash.match(/^#\/p\/([a-f0-9]+)/);
+  const pid = pm ? pm[1] : state.currentProjectId;
+  // 今見ているプロジェクト（設定・実行結果のページでは、その設定が入っているプロジェクト）
+  const activeGroup = gm ? gm[1] : pid ? (groupOf(state.projects.find((p) => p.id === pid))?.id || 'none') : null;
   const link = (href, ic, label, active, extra) => h('a', { href, class: `side-link ${active ? 'active' : ''}` }, ic, h('span', { class: 'name' }, label), extra);
+  const groupLink = (gid, name) => {
+    const ps = projectsIn(gid);
+    const running = state.running && ps.some((p) => p.id === state.running.projectId);
+    const st = ps.map(statusOf);
+    const worst = ['ng', 'warn', 'ok'].find((k) => st.includes(k)) || '';
+    const n = (k) => st.filter((x) => x === k).length;
+    const dot = running ? icon('refresh', 'spin') : h('span', { class: `dot ${worst}`, title: ps.length ? `NG ${n('ng')} / 要確認 ${n('warn')} / OK ${n('ok')} / 未実行 ${n('none')}（URLの数）` : 'URLがありません' });
+    return link(`#/g/${gid || 'none'}`, dot, name, activeGroup === (gid || 'none'), h('span', { class: 'count' }, ps.length));
+  };
+  const loose = projectsIn(null).length;
   $side.replaceChildren(
     h('a', { href: '#/', class: 'side-brand' }, h('span', { class: 'logo' }, icon('spark')), 'GA Click Audit'),
     h('div', { class: 'side-section' },
       link('#/', icon('home'), 'ホーム', hash === '#/' || hash === '#' || hash === ''),
       link('#/crawl', state.crawling ? icon('refresh', 'spin') : icon('search'), 'サイトを巡回', hash.startsWith('#/crawl'))),
     h('div', { class: 'side-section' },
-      h('div', { class: 'side-label' }, '監査の設定'),
-      state.projects.length ? state.projects.map((p) => {
-        const running = state.running && state.running.projectId === p.id;
-        const lr = [...(p.recentRuns || [])].reverse().find((r) => r.status === 'done' && r.summary);
-        const dot = running ? icon('refresh', 'spin') : h('span', { class: `dot ${lr && lr.summary ? (lr.summary.ng ? 'ng' : lr.summary.warn ? 'warn' : 'ok') : ''}`, title: lr && lr.summary ? `NG ${lr.summary.ng} / 要確認 ${lr.summary.warn} / OK ${lr.summary.ok}` : '未実行' });
-        return link(`#/p/${p.id}`, dot, p.name, p.id === activeId);
-      }) : h('div', { class: 'side-label' }, 'まだありません')),
-    h('div', { class: 'side-foot' }, h('a', { href: '#/new', class: 'btn primary' }, icon('plus'), '新しい設定')));
+      h('div', { class: 'side-label' }, 'プロジェクト'),
+      state.groups.map((g) => groupLink(g.id, g.name)),
+      loose ? groupLink(null, '未分類') : null,
+      !state.groups.length && !loose ? h('div', { class: 'side-label' }, 'まだありません') : null),
+    h('div', { class: 'side-foot' }, h('button', { class: 'btn primary', onclick: newGroup }, icon('plus'), '新しいプロジェクト')));
 }
 
 // ---------- 実行中バナー（どのページにいても見える） ----------
@@ -76,6 +88,8 @@ async function pollStatus() {
   renderBanner();
 }
 setInterval(pollStatus, 2000);
+// 設定を移した・作ったなど、一覧を取り直したらすぐサイドバーの件数も直す（ページを離れても外さない）
+state.listeners.add(renderSidebar);
 
 // ---------- ページ切り替え ----------
 let currentHash = location.hash;
@@ -91,14 +105,17 @@ async function route() {
   window.scrollTo(0, 0);
   $side.classList.remove('open');
   const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
-  state.currentProjectId = null;
+  state.currentProjectId = null; // 実行結果のページは、読み込んだあとで設定のIDを入れる（サイドバーの現在地用）
   $app.replaceChildren(h('div', { class: 'skeleton' }));
   try {
     if (!parts.length) await homePage($app);
     else if (parts[0] === 'new') await projectPage($app, null, 'settings');
+    else if (parts[0] === 'g' && parts[2] === 'new') await projectPage($app, null, 'settings', parts[1]);
+    else if (parts[0] === 'g') await groupPage($app, parts[1] === 'none' ? null : parts[1]);
     else if (parts[0] === 'p') { state.currentProjectId = parts[1]; await projectPage($app, parts[1], parts[2] || 'overview'); }
     else if (parts[0] === 'run') await runPage($app, parts[1], parts[2] || 'report');
-    else if (parts[0] === 'crawl' && (!parts[1] || parts[1] === 'from')) await crawlListPage($app, parts[2]);
+    else if (parts[0] === 'crawl' && (!parts[1] || parts[1] === 'from')) await crawlListPage($app, { projectId: parts[2] });
+    else if (parts[0] === 'crawl' && parts[1] === 'group') await crawlListPage($app, { groupId: parts[2] });
     else if (parts[0] === 'crawl') await crawlPage($app, parts[1]);
     else $app.replaceChildren(notFound());
   } catch (e) {

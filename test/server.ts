@@ -202,7 +202,9 @@ try {
     const base = await (await fetch(`${B}/api/projects`, { method: 'POST', headers: json, body: JSON.stringify({
       name: '巡回の元', config: { url: `${B}/demo-site/index.html`, auth: { basic: { username: 'u', password: 'secret-pass' } } },
     }) })).json();
-    const start = await fetch(`${B}/api/crawls`, { method: 'POST', headers: json, body: JSON.stringify({ projectId: base.id, options: { maxPages: 10, delayMs: 0, sitemap: false, ignoreQuery: true } }) });
+    const dest = await (await fetch(`${B}/api/groups`, { method: 'POST', headers: json, body: JSON.stringify({ name: '巡回の入れ先' }) })).json();
+    assert.equal((await fetch(`${B}/api/crawls`, { method: 'POST', headers: json, body: JSON.stringify({ projectId: base.id, groupId: '000000000000', options: { maxPages: 1 } }) })).status, 400);
+    const start = await fetch(`${B}/api/crawls`, { method: 'POST', headers: json, body: JSON.stringify({ projectId: base.id, groupId: dest.id, options: { maxPages: 10, delayMs: 0, sitemap: false, ignoreQuery: true } }) });
     assert.equal(start.status, 201);
     const c0 = await start.json();
     // 巡回中は監査を始められない（ブラウザを使う作業は1つずつ）
@@ -224,9 +226,11 @@ try {
     assert.match(csv, /next\.html/);
     const made = await fetch(`${B}/api/crawls/${c0.id}/projects`, { method: 'POST', headers: json, body: JSON.stringify({ patterns: ['/demo-site/next.html'] }) });
     assert.equal(made.status, 201);
-    const { created } = await made.json();
+    const { created, groupId } = await made.json();
     assert.equal(created.length, 1);
+    assert.equal(groupId, dest.id);
     const raw = JSON.parse(await readFile(path.join(data, 'projects', `${created[0].id}.json`), 'utf8'));
+    assert.equal(raw.groupId, dest.id); // 巡回で選んだプロジェクトに入る
     assert.match(raw.config.url, /\/demo-site\/next\.html/);
     assert.equal(raw.config.auth.basic.password, 'secret-pass'); // 同じオリジンなので引き継ぐ
     assert.equal((await fetch(`${B}/api/crawls/${c0.id}/projects`, { method: 'POST', headers: json, body: JSON.stringify({ patterns: ['/nope'] }) })).status, 400);
@@ -249,6 +253,43 @@ try {
       await new Promise((r) => setTimeout(r, 500));
     }
     assert.ok(c.log.some((l: string) => l.includes('認証情報は使いません')), c.log.join('\n'));
+  });
+  await test('プロジェクト: 作る・名前を変える・設定を移す・ホストごとにまとめる・消しても設定は未分類に残る', async () => {
+    const post = (u: string, b: unknown) => fetch(`${B}${u}`, { method: 'POST', headers: json, body: JSON.stringify(b) });
+    assert.equal((await post('/api/groups', { name: '  ' })).status, 400);
+    const g = await (await post('/api/groups', { name: '本番' })).json();
+    assert.ok(g.id);
+    const r1 = await (await fetch(`${B}/api/groups/${g.id}`, { method: 'PUT', headers: json, body: JSON.stringify({ name: '本番サイト' }) })).json();
+    assert.equal(r1.name, '本番サイト');
+    // 作るときにプロジェクトを指定できる。無いプロジェクトは 400
+    const a = await (await post('/api/projects', { name: 'A', groupId: g.id, config: { url: 'https://a.example/x' } })).json();
+    assert.equal(a.groupId, g.id);
+    assert.equal((await post('/api/projects', { name: 'X', groupId: 'abcdef123456', config: { url: 'https://a.example/' } })).status, 400);
+    const b = await (await post('/api/projects', { name: 'B', config: { url: 'https://b.example/y' } })).json();
+    const c = await (await post('/api/projects', { name: 'C', config: { url: 'https://b.example/z' } })).json();
+    assert.equal(b.groupId, undefined);
+    // まとめて移す（null で未分類へ）
+    assert.equal((await (await post('/api/projects/move', { ids: [b.id], groupId: g.id })).json()).moved, 1);
+    assert.equal((await (await fetch(`${B}/api/projects/${b.id}`)).json()).groupId, g.id);
+    await post('/api/projects/move', { ids: [b.id], groupId: null });
+    assert.equal((await (await fetch(`${B}/api/projects/${b.id}`)).json()).groupId, undefined);
+    assert.equal((await post('/api/projects/move', { ids: [] })).status, 400);
+    // 設定の保存でもプロジェクトを変えられる（groupId を送らなければそのまま）
+    const putA = await (await fetch(`${B}/api/projects/${a.id}`, { method: 'PUT', headers: json, body: JSON.stringify({ name: 'A', config: { url: 'https://a.example/x' } }) })).json();
+    assert.equal(putA.groupId, g.id);
+    // 未分類をホストごとにまとめる: b.example の2件が1つのプロジェクトに入る
+    const r = await (await post('/api/groups/by-host', {})).json();
+    assert.ok(r.moved >= 2, JSON.stringify(r));
+    const groups = await (await fetch(`${B}/api/groups`)).json();
+    const bg = groups.find((x: any) => x.name === 'b.example');
+    assert.ok(bg);
+    for (const id of [b.id, c.id]) assert.equal((await (await fetch(`${B}/api/projects/${id}`)).json()).groupId, bg.id);
+    // プロジェクトを消しても、中の設定は消えず未分類に戻る
+    assert.equal((await fetch(`${B}/api/groups/${bg.id}`, { method: 'DELETE', headers: json })).status, 200);
+    const back = await fetch(`${B}/api/projects/${b.id}`);
+    assert.equal(back.status, 200);
+    assert.equal((await back.json()).groupId, undefined);
+    assert.equal((await fetch(`${B}/api/groups/${bg.id}`)).status, 404);
   });
   await test('L2: CSV 書き出しは数式セルを無害化する', async () => {
     const r = await fetch(`${B}/api/whitelist/csv-export`, { method: 'POST', headers: json, body: JSON.stringify({ rows: [{ event: '=1+1', param: '@x', kind: 'required', values: '' }] }) });

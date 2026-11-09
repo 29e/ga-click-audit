@@ -24,6 +24,7 @@ import { buildXlsx, xlsxFileName, type XlsxInput } from './export-xlsx.js';
 import {
   ROOT, DATA_DIR, deleteProject, getProject, getRunMeta, listProjects, listRuns, newId, readRunFile, runDir,
   saveProject, saveRunMeta, type Project, type ProjectConfig, type RunMeta,
+  deleteGroup, getGroup, listGroups, saveGroup, type Group,
   crawlDir, deleteCrawl, getCrawlMeta, getCrawlResult, listCrawls, saveCrawlMeta, saveCrawlResult, type CrawlMeta,
 } from './store.js';
 import { csvToRows, mergeRows, rowsToCsv, rowsToWhitelist, whitelistToRows, type WhitelistRow } from './whitelist-rows.js';
@@ -147,17 +148,18 @@ function configForUrl(base: Project | null, url: string): { config: AuditConfig;
   return { config, droppedAuth };
 }
 
-async function startCrawl(b: { url?: string; projectId?: string; options?: Partial<CrawlOptions> }): Promise<CrawlMeta> {
+async function startCrawl(b: { url?: string; projectId?: string; groupId?: string; options?: Partial<CrawlOptions> }): Promise<CrawlMeta> {
   if (busy()) throw new HttpError(409, '別の監査（または対象の確認・サイトの巡回）を実行中です。終わるか中止してから実行してください');
   const base = b.projectId ? await getProject(b.projectId) : null;
   if (b.projectId && !base) throw new HttpError(404, '引き継ぐ設定が見つかりません');
+  const groupId = await checkGroupId(b.groupId);
   const url = String(b.url ?? '').trim() || base?.config.url || '';
   if (!url) throw new HttpError(400, '開始URLを入れてください');
   const { config, droppedAuth } = configForUrl(base, url);
   let options: CrawlOptions;
   try { options = resolveCrawlOptions(b.options ?? {}); } catch (e: any) { throw new HttpError(400, e.message); }
   const meta: CrawlMeta = {
-    id: newId(), url: config.url, projectId: base?.id, projectName: base?.name, startedAt: new Date().toISOString(),
+    id: newId(), url: config.url, projectId: base?.id, projectName: base?.name, groupId, startedAt: new Date().toISOString(),
     status: 'running', options, device: config.device,
   };
   await saveCrawlMeta(meta);
@@ -217,6 +219,9 @@ async function projectsFromCrawl(meta: CrawlMeta, r: CrawlResult, picked: string
   if (!Array.isArray(picked) || !picked.length) throw new HttpError(400, 'パターンを選んでください');
   if (picked.length > 100) throw new HttpError(400, '一度に作れる設定は100件までです');
   const base = meta.projectId ? await getProject(meta.projectId) : null;
+  // 巡回のときに選んだプロジェクトへ入れる（消されていたら、引き継いだ設定と同じプロジェクト・それも無ければ未分類）
+  const groupId = (meta.groupId && (await getGroup(meta.groupId)) ? meta.groupId : undefined)
+    ?? (base?.groupId && (await getGroup(base.groupId)) ? base.groupId : undefined);
   const host = (() => { try { return new URL(r.startUrl).host; } catch { return ''; } })();
   const created: { id: string; name: string; url: string }[] = [];
   const notes: string[] = [];
@@ -236,6 +241,7 @@ async function projectsFromCrawl(meta: CrawlMeta, r: CrawlResult, picked: string
       id: newId(),
       // 元の設定の名前はページ固有のことが多いので、ホスト＋パターンにする（本番・ステージングの区別もつく）
       name: `${host}${pat.pattern}`.slice(0, 120),
+      ...(groupId ? { groupId } : {}),
       config,
       whitelist: base?.whitelist ? structuredClone(base.whitelist) : null,
       ...(base?.session ? { session: structuredClone(base.session) } : {}),
@@ -244,7 +250,7 @@ async function projectsFromCrawl(meta: CrawlMeta, r: CrawlResult, picked: string
     await saveProject(pr);
     created.push({ id: pr.id, name: pr.name, url: pat.representative });
   }
-  return { created, notes };
+  return { created, notes, groupId: groupId ?? null };
 }
 
 const CSV_FORMULA = /^[=+\-@\t\r]/;
@@ -357,11 +363,48 @@ function mergeConfig(prev: ProjectConfig | undefined, next: ProjectConfig): Proj
   return next;
 }
 
+/** 画面から渡されたプロジェクトのID。空なら未分類（undefined）、存在しなければ 400 */
+async function checkGroupId(id: unknown): Promise<string | undefined> {
+  if (id === undefined || id === null || id === '') return undefined;
+  if (typeof id !== 'string' || !(await getGroup(id).catch(() => null))) throw new HttpError(400, 'プロジェクトが見つかりません');
+  return id;
+}
+
+const groupName = (s: unknown) => {
+  const n = String(s ?? '').trim().slice(0, 120);
+  if (!n) throw new HttpError(400, 'プロジェクトの名前を入れてください');
+  return n;
+};
+async function createGroup(name: string): Promise<Group> {
+  const now = new Date().toISOString();
+  const g: Group = { id: newId(), name, createdAt: now, updatedAt: now };
+  await saveGroup(g);
+  return g;
+}
+
+/** 未分類の監査の設定を、URLのホストごとのプロジェクトにまとめる（同じ名前のプロジェクトがあればそこへ入れる） */
+async function groupUnassignedByHost() {
+  const groups = await listGroups();
+  const byName = new Map(groups.map((g) => [g.name, g]));
+  let moved = 0, created = 0;
+  for (const p of await listProjects()) {
+    if (p.groupId && groups.some((g) => g.id === p.groupId)) continue;
+    const host = (() => { try { return new URL(p.config.url ?? '').host; } catch { return ''; } })() || 'URLなし';
+    let g = byName.get(host);
+    if (!g) { g = await createGroup(host); byName.set(host, g); created++; }
+    p.groupId = g.id;
+    await saveProject(p);
+    moved++;
+  }
+  return { moved, created };
+}
+
 async function demoProject(): Promise<Project> {
   const wl = YAML.parse(await readFile(path.join(ROOT, 'demo', 'whitelist.yml'), 'utf8')) as Whitelist;
   const now = new Date().toISOString();
   return {
     id: newId(), name: 'デモサイト', createdAt: now, updatedAt: now, whitelist: wl,
+    groupId: ((await listGroups()).find((g) => g.name === 'デモ') ?? (await createGroup('デモ'))).id,
     config: { url: `http://${HOST}:${port}/demo-site/index.html`, normalRuns: 2, waitAfterClickMs: 1500, concurrency: 4 },
   };
 }
@@ -572,7 +615,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
 
   if (p === '/api/crawls' && m === 'GET') return send(res, 200, (await listCrawls()).map(withCrawlLive));
   if (p === '/api/crawls' && m === 'POST') {
-    const b = await body<{ url?: string; projectId?: string; options?: Partial<CrawlOptions> }>(req);
+    const b = await body<{ url?: string; projectId?: string; groupId?: string; options?: Partial<CrawlOptions> }>(req);
     return send(res, 201, await startCrawl(b));
   }
   if ((mm = p.match(/^\/api\/crawls\/([a-f0-9]+)$/))) {
@@ -608,11 +651,50 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
       return { ...publicProject(pr), lastRun: mine[0] ? withLive(mine[0]) : null, recentRuns: mine.slice(0, 12).reverse() };
     }));
   }
+  if (p === '/api/groups' && m === 'GET') return send(res, 200, await listGroups());
+  if (p === '/api/groups' && m === 'POST') {
+    const b = await body<{ name?: string }>(req);
+    return send(res, 201, await createGroup(groupName(b.name)));
+  }
+  if (p === '/api/groups/by-host' && m === 'POST') return send(res, 200, await groupUnassignedByHost());
+  if ((mm = p.match(/^\/api\/groups\/([a-f0-9]+)$/))) {
+    const g = await getGroup(mm[1]);
+    if (!g) throw new HttpError(404, 'プロジェクトが見つかりません');
+    if (m === 'GET') return send(res, 200, g);
+    if (m === 'PUT') {
+      const b = await body<{ name?: string }>(req);
+      g.name = groupName(b.name);
+      g.updatedAt = new Date().toISOString();
+      await saveGroup(g);
+      return send(res, 200, g);
+    }
+    if (m === 'DELETE') {
+      await deleteGroup(g.id);
+      return send(res, 200, { ok: true });
+    }
+  }
+  /** 監査の設定をまとめて別のプロジェクトへ移す（groupId が空なら未分類へ） */
+  if (p === '/api/projects/move' && m === 'POST') {
+    const b = await body<{ ids?: string[]; groupId?: string | null }>(req);
+    if (!Array.isArray(b.ids) || !b.ids.length) throw new HttpError(400, '移す設定を選んでください');
+    const groupId = await checkGroupId(b.groupId);
+    let moved = 0;
+    for (const id of b.ids) {
+      const pr = typeof id === 'string' ? await getProject(id).catch(() => null) : null;
+      if (!pr) continue;
+      if (groupId) pr.groupId = groupId; else delete pr.groupId;
+      await saveProject(pr);
+      moved++;
+    }
+    return send(res, 200, { moved });
+  }
   if (p === '/api/projects' && m === 'POST') {
-    const b = await body<{ name?: string; config?: ProjectConfig; demo?: boolean }>(req);
+    const b = await body<{ name?: string; config?: ProjectConfig; demo?: boolean; groupId?: string }>(req);
     const now = new Date().toISOString();
+    const groupId = b.demo ? undefined : await checkGroupId(b.groupId);
     const pr: Project = b.demo ? await demoProject() : {
       id: newId(), name: (b.name ?? '').trim() || '名前なし', createdAt: now, updatedAt: now, whitelist: null,
+      ...(groupId ? { groupId } : {}),
       config: mergeConfig(undefined, b.config ?? {}),
     };
     await saveProject(pr);
@@ -623,8 +705,9 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     if (!pr) throw new HttpError(404, '設定が見つかりません');
     if (m === 'GET') return send(res, 200, publicProject(pr));
     if (m === 'PUT') {
-      const b = await body<{ name?: string; config: ProjectConfig }>(req);
+      const b = await body<{ name?: string; config: ProjectConfig; groupId?: string | null }>(req);
       pr.name = (b.name ?? pr.name).trim() || pr.name;
+      if ('groupId' in b) { const g = await checkGroupId(b.groupId); if (g) pr.groupId = g; else delete pr.groupId; }
       pr.config = mergeConfig(pr.config, b.config ?? {});
       pr.updatedAt = new Date().toISOString();
       await saveProject(pr);

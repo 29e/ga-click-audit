@@ -1,13 +1,18 @@
 // 実行結果のページ: レポート（埋め込み）・前回との比較・ログ
-import { h, icon, api, summaryChips, runStatusChip, fmtDate, fmtDur, DEVICE, DEVICE_ICON, devOf, tag } from '../lib.js';
+import { h, icon, api, summaryChips, runStatusChip, fmtDate, fmtDur, DEVICE, DEVICE_ICON, devOf, tag, state, refreshProjects, groupOf } from '../lib.js';
 import { crumbs, excelMenu } from './common.js';
 
 export async function runPage(root, runId, tab) {
   const meta = await api('GET', `/api/runs/${runId}`);
   const back = `#/p/${meta.projectId}`;
+  state.currentProjectId = meta.projectId; // サイドバーで、この設定が入っているプロジェクトを選んだ表示にする
+  if (!state.projects.length) await refreshProjects();
+  const pr = state.projects.find((x) => x.id === meta.projectId);
+  const g = pr ? groupOf(pr) : null;
+  const groupCrumb = pr ? (g ? { label: g.name, href: `#/g/${g.id}` } : { label: '未分類', href: '#/g/none' }) : null;
   const tabs = [['report', 'レポート', 'doc'], ['diff', '前回との比較', 'diff'], ['log', 'ログ', 'terminal']];
   root.replaceChildren(
-    crumbs({ label: meta.projectName, href: back }, { label: `${fmtDate(meta.startedAt)} の実行` }),
+    crumbs(...[groupCrumb, { label: meta.projectName, href: back }, { label: `${fmtDate(meta.startedAt)} の実行` }].filter(Boolean)),
     h('div', { class: 'page-head' },
       h('div', {},
         h('h1', {}, `${meta.projectName} の結果`),

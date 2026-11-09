@@ -1,18 +1,23 @@
 // サイトの巡回: リンクをたどってページを集め、監査すべきURLパターン（同じ作りのページのまとまり）を洗い出す
-import { h, icon, api, toast, confirmDialog, every, onLeave, field, setFieldError, refreshProjects, runStatusChip, fmtDate, fmtDur, fmtSec, DEVICE } from '../lib.js';
+import { h, icon, api, toast, confirmDialog, every, onLeave, field, setFieldError, refreshProjects, runStatusChip, fmtDate, fmtDur, fmtSec, DEVICE, state, groupOf, projectsIn } from '../lib.js';
 import { crumbs } from './common.js';
 
 const lines = (s) => s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
 
 // ---------------- 巡回を始める（と履歴） ----------------
 
-export async function crawlListPage(root, fromProjectId) {
+/** from.projectId: この設定を引き継いで巡回 / from.groupId: このプロジェクトに入れる設定を作るために巡回 */
+export async function crawlListPage(root, { projectId: fromProjectId, groupId: fromGroupId } = {}) {
   const [crawls, projects] = await Promise.all([api('GET', '/api/crawls'), refreshProjects()]);
+  const fromProject = projects.find((p) => p.id === fromProjectId);
+  const destGroupId = fromGroupId || (fromProject && groupOf(fromProject)?.id) || '';
   const num = (v, min, max, step = 1) => h('input', { type: 'number', value: v, min, max, step });
   const f = {
     project: h('select', {}, h('option', { value: '' }, '引き継がない（URLだけで巡回）'),
       projects.map((p) => h('option', { value: p.id, selected: p.id === fromProjectId ? 'selected' : null }, `${p.name}（${p.config.url}）`))),
     url: h('input', { type: 'url', placeholder: 'https://example.com/' }),
+    group: h('select', {}, h('option', { value: '' }, '未分類'),
+      state.groups.map((g) => h('option', { value: g.id, selected: g.id === destGroupId ? 'selected' : null }, g.name))),
     maxPages: num(100, 1, 2000),
     maxDepth: num(5, 0, 20),
     samples: num(3, 1, 20),
@@ -63,6 +68,7 @@ export async function crawlListPage(root, fromProjectId) {
       const m = await api('POST', '/api/crawls', {
         url: f.url.value.trim(),
         projectId: f.project.value || undefined,
+        groupId: f.group.value || undefined,
         options: {
           maxPages: Number(f.maxPages.value), maxDepth: Number(f.maxDepth.value), samplesPerPattern: Number(f.samples.value),
           minVariants: Number(f.minVariants.value), include: lines(f.include.value), exclude: lines(f.exclude.value),
@@ -101,6 +107,7 @@ export async function crawlListPage(root, fromProjectId) {
         field('設定を引き継ぐ', f.project, 'Basic認証・ログイン状態・端末を、既存の監査の設定から使います', { badge: '任意' }),
         inherit,
         field('開始URL', f.url, 'このURLと同じホストのページだけをたどります'),
+        field('作った設定を入れるプロジェクト', f.group, '結果から監査の設定を作るとき、このプロジェクトに入れます'),
         h('div', { class: 'grid-2' },
           field('開くページ数の上限', f.maxPages, '大きなサイトでも、同じ形のページは数件だけ開くので、100〜300で足りることが多いです'),
           field('リンクの深さの上限', f.maxDepth, '開始URLから何回リンクをたどるか'),
@@ -122,6 +129,11 @@ export async function crawlListPage(root, fromProjectId) {
         h('div', { class: 'row', style: 'margin-top:16px;justify-content:flex-end' }, startBtn))),
     history);
   syncProject();
+  // プロジェクトから来たときは、そのプロジェクトのURLのオリジンを開始URLの候補にする
+  if (fromGroupId && !f.url.value) {
+    const u = projectsIn(fromGroupId).map((p) => p.config.url).find(Boolean);
+    try { if (u) f.url.value = `${new URL(u).origin}/`; } catch { /* 無視 */ }
+  }
   root.addEventListener('input', validate);
 }
 
@@ -143,8 +155,14 @@ export async function crawlPage(root, id) {
         h('div', { class: 'tags' },
           h('span', { class: 'tag' }, DEVICE[c.device || 'pc']),
           c.projectName ? h('span', { class: 'tag' }, icon('key'), `「${c.projectName}」から引き継ぎ`) : null,
+          destTag(),
           runStatusChip(c.status))),
       h('div', { class: 'head-actions' }, extra, h('a', { class: 'btn', href: '#/crawl' }, icon('chevron', 'flip'), '巡回の一覧')))];
+
+  // 結果から作る設定を入れるプロジェクト（巡回で選んだもの → 引き継いだ設定のプロジェクト → 未分類。サーバーと同じ順）
+  const dest = () => state.groups.find((g) => g.id === c.groupId) || groupOf(state.projects.find((p) => p.id === c.projectId)) || null;
+  const destName = () => (dest() ? `「${dest().name}」` : '未分類');
+  const destTag = () => { const g = dest(); return h('a', { class: 'tag', href: g ? `#/g/${g.id}` : '#/g/none' }, icon('list'), `入れる先: ${g ? g.name : '未分類'}`); };
 
   const logBox = () => {
     const log = h('pre', { class: 'log' }, (c.log || []).join('\n'));
@@ -244,7 +262,8 @@ export async function crawlPage(root, id) {
       try {
         const res = await api('POST', `/api/crawls/${c.id}/projects`, { patterns: [...picked] });
         await refreshProjects();
-        toast(`${res.created.length} 件の設定を作りました`);
+        const dg = res.groupId && state.groups.find((g) => g.id === res.groupId);
+        toast(`${res.created.length} 件の設定を「${dg ? dg.name : '未分類'}」に作りました`);
         for (const note of res.notes || []) toast(note, 'error');
         c = await api('GET', `/api/crawls/${c.id}`);
         draw();
@@ -271,7 +290,8 @@ export async function crawlPage(root, id) {
           h('thead', {}, h('tr', {}, h('th', {}, all), h('th', {}, 'パターン'), h('th', { class: 'num nowrap' }, 'ページ'), h('th', {}, '代表のURL'), h('th', { class: 'num nowrap', title: 'クリック対象の数' }, '要素'), h('th', { class: 'nowrap' }, '監査の設定'))),
           tbody)),
         h('div', { class: 'card-body spread' },
-          h('div', { class: 'small muted' }, c.projectName ? `「${c.projectName}」の設定・ホワイトリスト・ログイン状態を写して作ります` : 'URLだけを入れた設定を作ります（あとで設定画面で変えられます）'),
+          h('div', { class: 'small muted' }, c.projectName ? `「${c.projectName}」の設定・ホワイトリスト・ログイン状態を写して作ります` : 'URLだけを入れた設定を作ります（あとで設定画面で変えられます）',
+            `。入れる先: ${destName()}`),
           createBtn)),
       h('details', { class: 'card' }, h('summary', { class: 'card-body small muted', style: 'cursor:pointer' }, 'ログ'), h('div', { class: 'card-body' }, logBox()))];
   }
