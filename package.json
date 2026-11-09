@@ -20,7 +20,8 @@
     "tracking",
     "qa"
   ],
-  "author": "",
+  "author": "29e",
+  "license": "MIT",
   "type": "module",
   "dependencies": {
     "exceljs": "^4.4.0",
