@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>デモ: iframe の中にボタンがあるページ</title>
+<script src="mini-gtm.js"></script>
+</head>
+<body>
+<p>本文が同じサイトの iframe に入っているページ（プロ野球速報のような作り）。別オリジンの iframe（広告など）は対象にしない</p>
+<button data-ga-event="click_cta" data-ga-params='{"cta_name":"outer"}'>外のボタン</button>
+<iframe id="widget" src="frame-inner.html" width="360" height="200" style="border:0;display:block"></iframe>
+<iframe id="ad" src="http://localhost:4791/frame-inner.html" width="360" height="120" style="border:0;display:block"></iframe>
+</body>
+</html>

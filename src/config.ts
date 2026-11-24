@@ -18,6 +18,8 @@ export interface AuditConfig {
     exclude: string[];
     /** 拾う要素数の上限 */
     max: number;
+    /** true（既定）: 同じオリジンの iframe の中のリンク・ボタンも対象にする（広告など別オリジンの iframe は対象外） */
+    iframes: boolean;
   };
   collect: {
     /** GA4送信とみなすURLパス（正規表現）。サーバーサイドGTMの自社ドメインも拾えるようにパスで判定する */
@@ -155,7 +157,7 @@ const DEFAULTS: Omit<AuditConfig, 'url' | 'whitelist'> = {
   network: {},
   stubNavigation: true,
   output: './report',
-  targets: { selector: 'a, button, [role=button], input[type=submit], input[type=button]', exclude: [], max: 100 },
+  targets: { selector: 'a, button, [role=button], input[type=submit], input[type=button]', exclude: [], max: 100, iframes: true },
   collect: { pathPatterns: ['/g/collect$', '/mp/collect$'] },
   dataLayerName: 'dataLayer',
   settleMs: 500,

@@ -367,6 +367,18 @@ try {
     const off = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4791/autoplay.html', ...quick, clickWindowMs: 0 }), whitelist: null, outputDir: path.join(out, 'autoplay-off') }, { log: () => {}, only: [byText['記事へ'].target.index] });
     assert.deepEqual(off.results[0].issues.map((i) => i.code).sort(), ['duplicate', 'lost_on_navigation']);
   });
+  await test('同じサイトの iframe の中のボタンもクリックして判定する（別オリジンの iframe は対象にしない・設定でオフにできる）', async () => {
+    const r = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4791/frame.html', ...quick }), whitelist: null, outputDir: path.join(out, 'frame') }, { log: () => {} });
+    assert.deepEqual(r.results.map((x) => x.target.text).sort(), ['中のボタン', '外のボタン']);
+    const inner = r.results.find((x) => x.target.text === '中のボタン')!;
+    assert.equal(inner.target.frame, '#widget');
+    assert.deepEqual(inner.issues.map((i) => i.code), []);
+    assert.deepEqual(inner.checks.map((c) => [c.event.name, c.event.params.cta_name]), [['click_cta', 'inner']]);
+    const outer = r.results.find((x) => x.target.text === '外のボタン')!;
+    assert.ok(inner.target.box.y > outer.target.box.y + outer.target.box.height, '位置は iframe の分だけずれてページ上の座標になる');
+    const off = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4791/frame.html', ...quick, targets: { iframes: false } as any }), whitelist: null, outputDir: path.join(out, 'frame-off') }, { log: () => {} });
+    assert.deepEqual(off.results.map((x) => x.target.text), ['外のボタン']);
+  });
   await test('要素を押す前に送られたイベント（表示計測）は判定に使わない', async () => {
     const r = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4791/shelf.html', ...quick }), whitelist: null, outputDir: path.join(out, 'shelf') }, { log: () => {} });
     const d = r.results.find((x) => x.target.text === 'ドラマ1')!;

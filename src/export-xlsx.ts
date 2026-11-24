@@ -45,6 +45,8 @@ export interface AuditSettings {
   targetSelector: string;
   targetExclude: string[];
   targetMax: number;
+  /** 同じサイトの iframe の中も対象にしたか（古い実行には無い） */
+  targetIframes?: boolean;
   allowHosts?: string[];
   allowUnsafeRequests: boolean;
   excludeDangerous: boolean;
@@ -59,7 +61,7 @@ export function pickSettings(c: AuditConfig): AuditSettings {
   return {
     normalRuns: c.normalRuns, waitAfterClickMs: c.waitAfterClickMs, flushWaitMs: c.flushWaitMs, clickWindowMs: c.clickWindowMs, settleMs: c.settleMs,
     stubNavigation: c.stubNavigation, blockSend: c.blockSend, ignoreEvents: c.ignoreEvents, ga360: !!c.ga360,
-    targetSelector: c.targets.selector, targetExclude: c.targets.exclude, targetMax: c.targets.max,
+    targetSelector: c.targets.selector, targetExclude: c.targets.exclude, targetMax: c.targets.max, targetIframes: c.targets.iframes,
     allowHosts: c.network.allowHosts, allowUnsafeRequests: !!c.network.allowUnsafeRequests,
     excludeDangerous: c.excludeDangerous, excludeLogout: c.excludeLogout, viewport: c.viewport, userAgent: c.userAgent,
     usedLogin: !!c.storageState, usedBasicAuth: !!c.auth?.basic,
@@ -185,6 +187,7 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
     ['クリック対象', st.targetSelector],
     ['対象から除外', st.targetExclude.join(', ')],
     ['対象の上限', st.targetMax],
+    ['同じサイトの iframe の中も対象', st.targetIframes === undefined ? '（記録なし）' : yn(st.targetIframes)],
     ['通信を許可するホスト', st.allowHosts?.join(', ') || '（制限なし）'],
     ['GET以外の通信を通す', yn(st.allowUnsafeRequests)],
     ['危険そうな要素を押さない', yn(st.excludeDangerous)],

@@ -1,6 +1,6 @@
-import type { Browser, BrowserContext, Page, Route } from 'playwright';
+import type { Browser, BrowserContext, Frame, Page, Route } from 'playwright';
 import { stepLabel, type AuditConfig, type ScenarioStep } from './config.js';
-import { CLICK_PROBE_JS, ENUMERATE_JS, FLUSH_JS, OVERLAY_JS, PAGE_SIZE_JS, UNFLUSH_JS, initScript } from './browser-scripts.js';
+import { CLICK_PROBE_JS, ENUMERATE_JS, FLUSH_JS, FRAME_PATH_JS, OVERLAY_JS, PAGE_SIZE_JS, UNFLUSH_JS, initScript } from './browser-scripts.js';
 import { parseCollect } from './collect.js';
 import { regexTest } from './safe-regex.js';
 import { contextOptionsFor } from './devices.js';
@@ -23,6 +23,8 @@ export interface Target {
   scenarioIndex?: number;
   /** ビューポート上の位置（列挙した時点。シナリオの撮影用） */
   vbox?: Box;
+  /** 同じオリジンの iframe の中の要素なら、その iframe のCSSパス（selector は iframe の中のドキュメントでのパス） */
+  frame?: string;
 }
 
 export type Mode = 'normal' | 'hold';
@@ -137,6 +139,10 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
     inSteps: false,
     /** クリックしたドキュメントのID（初期スクリプトが振る）。SPAはURLが変わっても同じドキュメント */
     originDocId: null as string | null,
+    /** クリックしたフレーム（iframe の中の要素ならその iframe。メインフレームのときは null） */
+    originFrame: null as Frame | null,
+    /** クリック元と認める「同じページ」のドキュメントID（クリックしたドキュメントと、iframe をクリックしたときのメインのドキュメント） */
+    originDocIds: new Set<string>(),
     /** クリック後にメインタブで新しいドキュメントが読み込まれた回数 */
     docEpoch: 0,
     clickHit: undefined as ClickHit | undefined,
@@ -174,14 +180,17 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
       if (!state.recording || !p || typeof p !== 'object') return;
       let isMain = false;
       try { isMain = src.frame === src.page.mainFrame(); } catch { /* ページが閉じた */ }
+      // クリックしたフレーム（iframe の中をクリックしたときはその iframe。それ以外はメインフレーム）
+      const isClickFrame = state.originFrame ? src.frame === state.originFrame : isMain;
       if (p.kind === 'hit') {
         if (typeof p.url !== 'string' || !p.url) return;
         if (p.body != null && typeof p.body !== 'string') return;
-        // サブフレーム（広告iframe等）の送信も記録はするが、必ず「クリック元以外」として扱う。
-        // 捨てると、その送信が通信としてだけ見えたときにメインタブ由来と推定され、クリックのイベントとして判定されてしまう
-        addHit(p.url, p.body ?? null, 'page-hook', isMain && typeof p.docId === 'string' && p.docId === state.originDocId);
+        // 無関係なサブフレーム（広告iframe等）の送信も記録はするが、必ず「クリック元以外」として扱う。
+        // 捨てると、その送信が通信としてだけ見えたときにメインタブ由来と推定され、クリックのイベントとして判定されてしまう。
+        // クリック元と認めるのは、メインフレームかクリックしたフレームから、クリック時のドキュメントのまま出た送信だけ
+        addHit(p.url, p.body ?? null, 'page-hook', (isMain || isClickFrame) && typeof p.docId === 'string' && state.originDocIds.has(p.docId));
       } else if (p.kind === 'dl') {
-        if (!isMain) return;
+        if (!isMain && !isClickFrame) return;
         if (src.page !== state.mainPage || state.dataLayer.length >= MAX_DL_ENTRIES) return;
         let json: string | undefined;
         try { json = JSON.stringify(p.entry); } catch { /* 循環参照等 */ }
@@ -190,11 +199,11 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
         state.dataLayer.push({ t: Date.now() - state.clickAt, entry });
       } else if (p.kind === 'press') {
         // 押し始め（クリックしたタブのクリックしたドキュメントの最初の1件）。'hit' と同じ binding を通るので、順番は送信と前後しない
-        if (!isMain || src.page !== state.mainPage || state.pressT !== undefined || p.docId !== state.originDocId) return;
+        if (!isClickFrame || src.page !== state.mainPage || state.pressT !== undefined || p.docId !== state.originDocId) return;
         state.pressT = Date.now() - state.clickAt;
       } else if (p.kind === 'clickHit') {
         // クリックしたタブのクリックしたドキュメントからの最初の1件だけ受ける
-        if (!isMain || src.page !== state.mainPage || state.clickHit || p.docId !== state.originDocId || typeof p.ok !== 'boolean') return;
+        if (!isClickFrame || src.page !== state.mainPage || state.clickHit || p.docId !== state.originDocId || typeof p.ok !== 'boolean') return;
         state.clickHit = { ok: p.ok, ...(!p.ok && typeof p.on === 'string' ? { on: p.on.slice(0, 120) } : {}) };
       }
     } catch { /* 不正な入力で監査全体を止めない */ }
@@ -383,9 +392,50 @@ export async function runSteps(page: Page, steps: ScenarioStep[]) {
   }
 }
 
+/** 同じオリジンの iframe（直下のものだけ。about:blank・srcdoc・広告など別オリジンは除く） */
+function sameOriginFrames(page: Page): Frame[] {
+  let origin: string;
+  try { origin = new URL(page.url()).origin; } catch { return []; }
+  return page.mainFrame().childFrames().filter((f) => { try { return new URL(f.url()).origin === origin; } catch { return false; } });
+}
+
+/** 取り込む iframe の数の上限 */
+const MAX_FRAMES = 10;
+
 async function enumerate(page: Page, cfg: AuditConfig, extra: { scope?: string; known?: string[] } = {}) {
   const args = { ...cfg.targets, excludeLogout: cfg.excludeLogout, excludeDangerous: cfg.excludeDangerous, ...extra };
   const res: { targets: Omit<Target, 'index'>[]; skipped: SkippedElement[] } = await page.evaluate(`(${ENUMERATE_JS})(${JSON.stringify(args)})`);
+  // 初期表示だけ、同じオリジンの iframe の中も対象にする（シナリオは手順を行ったあとのメインのページだけ）
+  if (cfg.targets.iframes && !extra.scope && !extra.known) {
+    for (const f of sameOriginFrames(page).slice(0, MAX_FRAMES)) {
+      const remaining = cfg.targets.max - res.targets.length;
+      if (remaining <= 0) break;
+      try {
+        const el = await f.frameElement();
+        // iframe 自身の、ページ上の位置・CSSパス・見えているか（見えない iframe の中は押せない）
+        // （ブラウザ内のコードは文字列で持つ方針なので、要素はいったん window に置いてから渡す）
+        await el.evaluate((e) => { (window as any).__gaAuditFrameEl = e; }).catch(() => {});
+        const info: { path: string; visible: boolean; x: number; y: number; vx: number; vy: number } = await page.evaluate(`((el) => {
+          delete window.__gaAuditFrameEl;
+          const r = el.getBoundingClientRect();
+          const s = getComputedStyle(el);
+          const cx = r.left + el.clientLeft, cy = r.top + el.clientTop;
+          return { path: (${FRAME_PATH_JS})(el), visible: r.width >= 1 && r.height >= 1 && s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) !== 0,
+            x: cx + scrollX, y: cy + scrollY, vx: cx, vy: cy };
+        })(window.__gaAuditFrameEl)`);
+        if (!info.visible) continue;
+        const inner: typeof res = await f.evaluate(`(${ENUMERATE_JS})(${JSON.stringify({ ...args, max: remaining })})`);
+        for (const t of inner.targets) {
+          // 位置は iframe の中の座標なので、ページの座標に直す（全体図・切り抜きはページ上の位置で描く）
+          const vb = t.vbox ?? { x: 0, y: 0, width: t.box.width, height: t.box.height };
+          res.targets.push({ ...t, frame: info.path,
+            box: { x: info.x + vb.x, y: info.y + vb.y, width: vb.width, height: vb.height },
+            vbox: { x: info.vx + vb.x, y: info.vy + vb.y, width: vb.width, height: vb.height } });
+        }
+        res.skipped.push(...inner.skipped.slice(0, Math.max(0, 100 - res.skipped.length)));
+      } catch { /* 読み込み中に消えた iframe などは飛ばす */ }
+    }
+  }
   return res;
 }
 
@@ -503,7 +553,18 @@ export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target
       s.state.inSteps = true;
       try { await runSteps(s.page, sc.steps); } finally { s.state.inSteps = false; }
     }
-    const loc = s.page.locator(target.selector).first();
+    // iframe の中の要素は、その iframe の中でたどる（クリックもフックもそのフレームで行う）
+    let clickFrame: Frame = s.page.mainFrame();
+    let loc = s.page.locator(target.selector).first();
+    if (target.frame) {
+      const fh = await s.page.locator(target.frame).first().elementHandle({ timeout: 5_000 });
+      const cf = await fh?.contentFrame();
+      if (!cf) throw new Error('iframe が見つかりません（ページが変わった可能性があります）');
+      if (!sameOriginFrames(s.page).includes(cf)) throw new Error('iframe が別のオリジンになっています（ページが変わった可能性があります）');
+      clickFrame = cf;
+      s.state.originFrame = cf;
+      loc = cf.locator(target.selector).first();
+    }
     await loc.scrollIntoViewIfNeeded({ timeout: 5_000 });
     // 一覧を作ったときと同じ要素か（新着一覧などは読み込むたびに中身が入れ替わり、同じセレクタで別の記事を押してしまう）
     if (target.href !== undefined) {
@@ -512,14 +573,18 @@ export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target
     }
     // クリック前にたまっている送信（読み込み時のイベント等）を先に吐き出させ、クリック由来と混ざらないようにする
     if (cfg.flushWaitMs > 0) {
-      await s.page.evaluate(`(${FLUSH_JS})()`);
+      const here = clickFrame === s.page.mainFrame() ? [clickFrame] : [s.page.mainFrame(), clickFrame];
+      await Promise.all(here.map((f) => f.evaluate(`(${FLUSH_JS})()`)));
       await s.page.waitForTimeout(Math.min(cfg.flushWaitMs, 1_000));
-      await s.page.evaluate(`(${UNFLUSH_JS})()`);
+      await Promise.all(here.map((f) => f.evaluate(`(${UNFLUSH_JS})()`)));
     }
-    s.state.originDocId = await s.page.evaluate('window.__gaAuditDocId ?? null');
+    s.state.originDocId = await clickFrame.evaluate('window.__gaAuditDocId ?? null');
+    // iframe をクリックしたときは、同じページのメインのドキュメントからの送信（親が代わりに送る場合）もクリック元と認める
+    const mainDocId: string | null = clickFrame === s.page.mainFrame() ? s.state.originDocId : await s.page.evaluate('window.__gaAuditDocId ?? null');
+    for (const id of [s.state.originDocId, mainDocId]) if (typeof id === 'string') s.state.originDocIds.add(id);
     // ブラウザ内のコードは文字列で持つ方針なので、要素はいったん window に置いてから渡す
     await loc.evaluate((el) => { (window as any).__gaAuditClickTarget = el; });
-    await s.page.evaluate(`(${CLICK_PROBE_JS})(window.__gaAuditClickTarget)`);
+    await clickFrame.evaluate(`(${CLICK_PROBE_JS})(window.__gaAuditClickTarget)`);
     s.state.recording = true;
     s.state.clickAt = Date.now();
     await loc.click({ timeout: 5_000, noWaitAfter: true });
@@ -529,7 +594,9 @@ export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target
     if (cfg.flushWaitMs > 0) {
       // 遷移を保留中のページや開いたばかりの別タブでは evaluate が返らないことがあるので、上限を付けて並列に投げる
       const withTimeout = (pr: Promise<unknown>) => Promise.race([pr.catch(() => {}), new Promise((r) => setTimeout(r, 1_000))]);
-      await Promise.all(s.ctx.pages().map((p) => withTimeout(p.evaluate(`(${FLUSH_JS})()`))));
+      // 各タブのメインフレームと、クリックしたタブの同じオリジンの iframe（iframe の中の gtag もためている）
+      const frames = s.ctx.pages().flatMap((p) => [p.mainFrame(), ...(p === s.page ? sameOriginFrames(p) : [])]);
+      await Promise.all(frames.map((f) => withTimeout(f.evaluate(`(${FLUSH_JS})()`))));
       await s.page.waitForTimeout(cfg.flushWaitMs).catch(() => {});
     }
   } catch (e: any) {

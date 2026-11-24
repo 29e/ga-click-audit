@@ -121,14 +121,8 @@ export function initScript(opts: { patterns: string[]; dataLayerName: string }):
 })();`;
 }
 
-/** クリック対象の要素を列挙する。引数: { selector, exclude, max } */
-export const ENUMERATE_JS = `(args) => {
-  const isVisible = (el) => {
-    const r = el.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) return false;
-    const s = getComputedStyle(el);
-    return s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) !== 0;
-  };
+/** 要素のCSSパス（idで一意になればそこまで、でなければ nth-of-type でたどる）。列挙と iframe の位置取りで共通 */
+const CSS_PATH_SRC = `
   const isUnique = (sel) => { try { return document.querySelectorAll(sel).length === 1; } catch (e) { return false; } };
   const cssPath = (el) => {
     const parts = [];
@@ -145,7 +139,23 @@ export const ENUMERATE_JS = `(args) => {
       cur = parent;
     }
     return parts.join(' > ');
+  };`;
+
+/** iframe 要素（のハンドル）のCSSパスを返す。locator.evaluate で使う */
+export const FRAME_PATH_JS = `(el) => {
+  ${CSS_PATH_SRC}
+  return cssPath(el);
+}`;
+
+/** クリック対象の要素を列挙する。引数: { selector, exclude, max } */
+export const ENUMERATE_JS = `(args) => {
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return false;
+    const s = getComputedStyle(el);
+    return s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) !== 0;
   };
+  ${CSS_PATH_SRC}
   const ex = args.exclude.length ? args.exclude.join(',') : null;
   // ログアウト・サインアウトはクリックしない（保存したログイン状態がサーバー側で無効になるため）
   const LOGOUT = /log[-_ ]?out|sign[-_ ]?out|ログアウト|サインアウト/i;
