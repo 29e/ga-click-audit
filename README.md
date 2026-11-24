@@ -293,7 +293,7 @@ normalRuns: 2                            # 通常モードの回数（欠損は�
 concurrency: 4
 blockSend: true                          # GA4への送信を止める
 ignoreEvents: [page_view, user_engagement, session_start, first_visit, scroll]
-ga360: false                             # GA4 360 のプロパティなら true（パラメータ値の上限を100→500文字として判定）。管理画面ではプロジェクトのページで選ぶ
+ga360: false                             # GA4 360 のプロパティなら true（パラメータ値 100→500文字・1イベントのパラメータ 25→100個・ユーザープロパティ 25→100個として判定）。管理画面ではプロジェクトのページで選ぶ
 viewport: { width: 1280, height: 800 }
 browser: auto                            # auto / chromium / chrome / msedge
 device: pc                               # pc / iphone / android（UA・画面サイズ・タッチ）。--device で上書き可

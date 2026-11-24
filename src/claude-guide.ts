@@ -4,19 +4,20 @@
  * 「何のデータか・どう読むか・何を検証して・何を出すか」が伝わるようにする。
  * 人が読んでも、各シート・用語の説明として使える。
  */
-import { ga4Limits, type Issue } from './judge.js';
+import { ga4Limits, type Ga4Limits, type Issue } from './judge.js';
 
 /** 見出し行（{ h }）か、[項目, 内容] の行 */
 export type GuideRow = { h: string } | [string, string];
 
 /** 問題コードごとの意味と、ツールがどう判断しているか */
-const issueHelp = (valueMax: number): Record<Issue['code'], string> => ({
+const issueHelp = (lim: Ga4Limits, tier: string): Record<Issue['code'], string> => ({
   lost_on_navigation: 'NG。遷移停止モードでは送られるイベントが、通常モードの一部または全部の回で送られていない。送信前にページが閉じている（GTM のリンククリックトリガーで「タグの配信を待つ」が無効など）',
   not_on_network: 'NG。ページ内で送信関数（sendBeacon / fetch 等）は呼ばれたが、ブラウザの通信として出ていない。ページ終了で破棄された可能性',
   unknown_event: 'NG。ホワイトリストに無いイベント名',
   missing_required: 'NG。ホワイトリストで必須のパラメータが送られていない',
   unlisted_param: 'NG。ホワイトリストに無いパラメータが送られている',
-  invalid_value: `NG。値がホワイトリストの許可値・正規表現に合わない、または GA4 の上限（${valueMax}文字）を超える`,
+  invalid_value: 'NG。値がホワイトリストの許可値・正規表現に合わない',
+  over_limit: `NG。GA4 の収集上限（${tier}）を超えている: イベント名・パラメータ名${lim.eventName}文字、パラメータ値${lim.paramValue}文字（page_location 等は別）、1イベントのパラメータ${lim.paramsPerEvent}個、ユーザープロパティ${lim.userProps}個・名前${lim.userPropName}文字・値${lim.userPropValue}文字。超えた値は切り捨てられ、超えた個数分は記録されない。ホワイトリストが無くても判定する`,
   duplicate: '要確認。1回のクリックで同じイベントが複数回送られた（遷移停止モードで数えている）',
   no_hit_gtm_click: '要確認。GA4 の送信は無いが、GTM の gtm.click / gtm.linkClick は発生した → タグが無いか、トリガー条件に合っていない',
   no_hit: '要確認。GA4 の送信も gtm.click も無い → GTM のクリックリスナーが動いていない（または計測対象外の要素）',
@@ -61,8 +62,8 @@ export function claudeGuideRows(ctx: { observeOnly: boolean; hasWhitelist: boole
   r('判定外', '次のイベントは判定に使っていない: 除外するイベント（概要の「除外するイベント」。page_view 等）/ 遷移先のページで送られたもの / 要素を押し始める前に送られたもの（クリックの直前に要素が画面に入ったときの表示計測など。クリックが原因ではありえない）/ クリックから「クリック後の受付時間」以上経ってからの dataLayer.push の後に送られ、通常モードでは見られなかったもの（カルーセルの自動切り替え・タイマー等）/ クリックが全回で別の要素に当たった・要素が入れ替わっていた要素の送信');
   r('送信経路', 'network = ブラウザの通信として観測 / page-hook = ページ内で送信関数が呼ばれたのを観測。page-hook だけで network が無いと「通信が出ていない」');
   r('GA4への送信', '初期設定では GA4 への送信は捕まえた後に止めている（本番データに影響しない）。GA4 の管理画面の数値とは照合できない');
-  r('GA4 の上限', `このプロパティは${tier}として判定している（概要の「GA4のプロパティ」）。パラメータ値は${lim.paramValue}文字まで、1イベントのパラメータは${lim.paramsPerEvent}個まで。page_location は1000文字まで。イベント名・パラメータ名は40文字まで`);
-  for (const [code, help] of Object.entries(issueHelp(lim.paramValue)) as [Issue['code'], string][]) {
+  r('GA4 の上限', `このプロパティは${tier}として判定している（概要の「GA4のプロパティ」）。パラメータ値は${lim.paramValue}文字まで（page_location は1000文字）、1イベントのパラメータは${lim.paramsPerEvent}個まで、ユーザープロパティは${lim.userProps}個まで。ここまでが標準と 360 で違う。イベント名・パラメータ名は40文字、ユーザープロパティは名前24文字・値36文字までで、どちらも同じ。これらを超えたものはツールが「GA4の上限超え」として NG にしている`);
+  for (const [code, help] of Object.entries(issueHelp(lim, tier)) as [Issue['code'], string][]) {
     r(`${code}`, `「${ctx.issueLabels[code]}」 ${help}`);
   }
 

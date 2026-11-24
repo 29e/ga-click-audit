@@ -107,7 +107,7 @@ export async function deleteProject(id: string) {
 export interface Group {
   id: string;
   name: string;
-  /** プロジェクトの GA4 プロパティが 360 か（パラメータ値の上限が 500 文字）。中の監査の設定すべてに効く */
+  /** プロジェクトの GA4 プロパティが 360 か（パラメータ値 500 文字・1イベント100個などの上限になる）。中の監査の設定すべてに効く */
   ga360?: boolean;
   createdAt: string;
   updatedAt: string;

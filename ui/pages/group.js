@@ -30,10 +30,19 @@ export async function groupPage(root, gid) {
         h('button', { onclick: remove }, icon('trash'), 'プロジェクトを削除')));
   }
   const sub = h('div', { class: 'sub' });
-  // GA4 のプロパティが 360 か。送信の中身からは分からないので、プロジェクトごとに選ぶ（パラメータ値の上限が変わる）
+  // GA4 のプロパティが 360 か。送信の中身からは分からないので、プロジェクトごとに選ぶ（収集の上限が変わる）
   const ga = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'GA4 のプロパティ', title: '次の実行から、中のすべてのURLの判定に使います' });
-  const drawGa = () => ga.replaceChildren(...[[false, '標準（値は100文字まで）'], [true, 'GA4 360（値は500文字まで）']].map(([v, l]) =>
-    h('button', { type: 'button', role: 'radio', 'aria-checked': String(!!g.ga360 === v), class: !!g.ga360 === v ? 'on' : '', onclick: () => setGa(v) }, l)));
+  const gaNote = h('span', { class: 'small muted' });
+  // 標準と 360 で違う上限（src/judge.ts の ga4Limits と同じ値）。名前の長さ（イベント名・パラメータ名40文字）などは共通
+  const GA_TIERS = [
+    [false, '標準', 'パラメータ値100文字・1イベント25個・ユーザープロパティ25個まで'],
+    [true, 'GA4 360', 'パラメータ値500文字・1イベント100個・ユーザープロパティ100個まで'],
+  ];
+  const drawGa = () => {
+    ga.replaceChildren(...GA_TIERS.map(([v, l, d]) =>
+      h('button', { type: 'button', role: 'radio', 'aria-checked': String(!!g.ga360 === v), class: !!g.ga360 === v ? 'on' : '', title: d, onclick: () => setGa(v) }, l)));
+    gaNote.textContent = GA_TIERS.find(([v]) => v === !!g.ga360)[2] + 'として判定（イベント名・パラメータ名40文字はどちらも同じ）';
+  };
   async function setGa(v) {
     if (!!g.ga360 === v) return;
     try { await api('PUT', `/api/groups/${g.id}`, { ga360: v }); g.ga360 = v; drawGa(); toast(v ? 'GA4 360 として判定します（次の実行から）' : '標準の GA4 として判定します（次の実行から）'); } catch (e) { toast(e.message, 'error'); }
@@ -41,7 +50,7 @@ export async function groupPage(root, gid) {
   if (g) drawGa();
   const head = h('div', { class: 'page-head' },
     h('div', { style: 'min-width:0' }, h('h1', {}, title), sub,
-      g ? h('div', { class: 'row', style: 'margin-top:8px;align-items:center;gap:8px' }, h('span', { class: 'small muted' }, 'GA4 のプロパティ'), ga) : null),
+      g ? h('div', { class: 'row', style: 'margin-top:8px;align-items:center;gap:8px' }, h('span', { class: 'small muted' }, 'GA4 のプロパティ'), ga, gaNote) : null),
     h('div', { class: 'head-actions' },
       g ? null : h('button', { class: 'btn', onclick: byHost, title: 'URLのホスト（example.com など）ごとにプロジェクトを作って、未分類の設定を入れます' }, icon('list'), 'ホストごとにまとめる'),
       h('a', { class: 'btn', href: g ? `#/crawl/group/${g.id}` : '#/crawl', title: 'サイトを巡回して、まだ設定の無いページの種類を洗い出し、まとめて設定を作る' }, icon('search'), 'サイトを巡回して追加'),

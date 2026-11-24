@@ -392,11 +392,37 @@ try {
   await test('GA4 360 ではパラメータ値の上限を500文字にする', async () => {
     const w: Whitelist = { events: { e: { required: ['p'], values: { p: { pattern: '^x+$' } } } } };
     const ev = (n: number) => ({ name: 'e', params: { p: 'x'.repeat(n) }, userProps: {}, t: 0, sources: ['network' as const], onOrigin: true, ignored: false });
-    assert.deepEqual(checkEvent(ev(135), w).issues.map((i) => i.code), ['invalid_value']);
+    assert.deepEqual(checkEvent(ev(135), w).issues.map((i) => i.code), ['over_limit']);
     assert.match(checkEvent(ev(135), w).issues[0].message, /上限は100文字/);
     assert.deepEqual(checkEvent(ev(135), w, ga4Limits(true)).issues, []);
     assert.match(checkEvent(ev(501), w, ga4Limits(true)).issues[0].message, /上限は500文字/);
     assert.equal(resolveConfig({ url: 'https://example.com/' }).ga360, false);
+  });
+  await test('GA4 の上限（パラメータ数・名前の長さ・ユーザープロパティ）は標準と 360 で切り替え、ホワイトリストが無くても判定する', async () => {
+    const mk = (params: Record<string, string>, userProps: Record<string, string> = {}, name = 'e') => ({ name, params, userProps, t: 0, sources: ['network' as const], onOrigin: true, ignored: false });
+    const many = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`p${i}`, 'v']));
+    const codes = (r: { issues: { code: string }[] }) => r.issues.map((i) => i.code);
+    assert.deepEqual(codes(checkEvent(mk(many(25)), null)), []);
+    assert.match(checkEvent(mk(many(26)), null).issues[0].message, /26個。GA4の上限は1イベント25個/);
+    assert.deepEqual(codes(checkEvent(mk(many(100)), null, ga4Limits(true))), []);
+    assert.deepEqual(codes(checkEvent(mk(many(101)), null, ga4Limits(true))), ['over_limit']);
+    // 名前の長さは 360 でも同じ
+    assert.deepEqual(codes(checkEvent(mk({}, {}, 'e'.repeat(41)), null, ga4Limits(true))), ['over_limit']);
+    assert.deepEqual(codes(checkEvent(mk({ ['p'.repeat(41)]: 'v' }), null, ga4Limits(true))), ['over_limit']);
+    // ホワイトリスト無しでも値の長さを見て、行を NG にする
+    const long = checkEvent(mk({ link_text: 'x'.repeat(101) }), null);
+    assert.deepEqual(codes(long), ['over_limit']);
+    assert.equal(long.check.rows[0].ok, false);
+    // page_location 等は別の上限
+    assert.deepEqual(codes(checkEvent(mk({ page_location: 'x'.repeat(1000), page_title: 'x'.repeat(300) }), null)), []);
+    assert.deepEqual(codes(checkEvent(mk({ page_title: 'x'.repeat(301) }), null)), ['over_limit']);
+    assert.deepEqual(codes(checkEvent(mk({ page_title: 'x'.repeat(301) }), null, ga4Limits(true))), []);
+    // ユーザープロパティ: 数は 25 / 100、名前24文字・値36文字は共通
+    const ups = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`u${i}`, 'v']));
+    assert.deepEqual(codes(checkEvent(mk({}, ups(26)), null)), ['over_limit']);
+    assert.deepEqual(codes(checkEvent(mk({}, ups(26)), null, ga4Limits(true))), []);
+    assert.deepEqual(codes(checkEvent(mk({}, { u: 'x'.repeat(37) }), null, ga4Limits(true))), ['over_limit']);
+    assert.deepEqual(codes(checkEvent(mk({}, { ['u'.repeat(25)]: 'v' }), null, ga4Limits(true))), ['over_limit']);
   });
   await test('遅れた push の後でも、通常モードで送られていたイベント（まとめ送信）は判定に残す', async () => {
     const ev = (name: string, t: number, params: Record<string, string> = {}) => ({ name, params, userProps: {}, t, sources: ['network' as const], onOrigin: true, ignored: false });
@@ -516,7 +542,7 @@ try {
     const t0 = Date.now();
     const { issues } = checkEvent({ name: 'e', params: { p: 'a'.repeat(200) + '!' }, userProps: {}, t: 0, sources: ['network'], onOrigin: true, ignored: false }, wl2);
     assert.ok(Date.now() - t0 < 500, '正規表現を実行していない');
-    assert.ok(issues.some((i) => i.code === 'invalid_value' && /長すぎ/.test(i.message)));
+    assert.ok(issues.some((i) => i.code === 'over_limit' && /長すぎ/.test(i.message)));
     const ok = checkEvent({ name: 'e', params: { p: 'aaa' }, userProps: {}, t: 0, sources: ['network'], onOrigin: true, ignored: false }, wl2);
     assert.equal(ok.issues.length, 0);
     // 100文字以内でも終わらない値は、時間制限で打ち切ってNG（以前は数十文字で数秒〜事実上無限に固まった）

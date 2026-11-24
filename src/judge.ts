@@ -14,6 +14,7 @@ export interface Issue {
     | 'missing_required'     // 必須パラメータ欠け
     | 'unlisted_param'       // 登録外パラメータ
     | 'invalid_value'        // 値の制約違反
+    | 'over_limit'           // GA4 の収集上限（名前の長さ・パラメータ数・値の長さ・ユーザープロパティ）を超えている
     | 'duplicate'            // 1クリックで同じイベントが複数回
     | 'no_hit_gtm_click'     // gtm.click は出たが GA4 送信なし
     | 'no_hit'               // gtm.click も GA4 送信もなし
@@ -44,11 +45,55 @@ export interface TargetResult {
 }
 
 /**
- * GA4 の収集の上限。標準と GA4 360 で違う（360 はパラメータ値 500 文字・1イベント100個）。
- * 送信の中身からはプロパティが 360 かどうか分からないので、設定（ga360）で切り替える
+ * GA4 の収集の上限（https://support.google.com/analytics/answer/9267744 ・ 360 は answer/11202874）。
+ * 標準と GA4 360 で違うのは、1イベントのパラメータ数（25 / 100）・パラメータ値の長さ（100 / 500 文字）・
+ * ユーザープロパティの数（25 / 100）。イベント名・パラメータ名（40文字）、ユーザープロパティの名前（24文字）・
+ * 値（36文字）は同じ。送信の中身からはプロパティが 360 かどうか分からないので、設定（ga360）で切り替える
  */
-export interface Ga4Limits { paramValue: number; paramsPerEvent: number }
-export const ga4Limits = (ga360?: boolean): Ga4Limits => (ga360 ? { paramValue: 500, paramsPerEvent: 100 } : { paramValue: 100, paramsPerEvent: 25 });
+export interface Ga4Limits {
+  paramValue: number;
+  paramsPerEvent: number;
+  userProps: number;
+  eventName: number;
+  paramName: number;
+  userPropName: number;
+  userPropValue: number;
+}
+export const ga4Limits = (ga360?: boolean): Ga4Limits => ({
+  ...(ga360 ? { paramValue: 500, paramsPerEvent: 100, userProps: 100 } : { paramValue: 100, paramsPerEvent: 25, userProps: 25 }),
+  eventName: 40, paramName: 40, userPropName: 24, userPropValue: 36,
+});
+/** 値の長さの上限が別に決まっているパラメータ（標準。360 はパラメータ値の上限の方が大きければそちら） */
+const PARAM_VALUE_EXCEPTIONS: Record<string, number> = { page_location: 1000, page_referrer: 420, page_title: 300 };
+export const paramValueMax = (name: string, limits: Ga4Limits) => Math.max(limits.paramValue, PARAM_VALUE_EXCEPTIONS[name] ?? 0);
+
+/** GA4 の収集上限を超えているところ。超えた分は GA4 で切り捨てられるか、記録されない */
+function limitIssues(ev: ObservedEvent, limits: Ga4Limits): { issues: Issue[]; tooLong: Map<string, string> } {
+  const issues: Issue[] = [];
+  const tooLong = new Map<string, string>();
+  const add = (message: string) => issues.push({ level: 'ng', code: 'over_limit', event: ev.name, message: `${ev.name}: ${message}` });
+  if (ev.name.length > limits.eventName) add(`イベント名が長すぎる（${ev.name.length}文字。GA4の上限は${limits.eventName}文字）`);
+  const names = Object.keys(ev.params);
+  if (names.length > limits.paramsPerEvent) add(`パラメータが多すぎる（${names.length}個。GA4の上限は1イベント${limits.paramsPerEvent}個で、超えた分は記録されない）`);
+  for (const [name, value] of Object.entries(ev.params)) {
+    if (name.length > limits.paramName) add(`パラメータ名「${name}」が長すぎる（${name.length}文字。GA4の上限は${limits.paramName}文字）`);
+    const s = String(value);
+    const max = paramValueMax(name, limits);
+    if (s.length > max) {
+      const note = `値が長すぎます（${s.length}文字。GA4の上限は${max}文字）`;
+      tooLong.set(name, note);
+      add(`「${name}」の値が長すぎる（${s.length}文字。GA4の上限は${max}文字で、超えた分は切り捨てられる）`);
+    }
+  }
+  const ups = Object.entries(ev.userProps ?? {});
+  if (ups.length > limits.userProps) add(`ユーザープロパティが多すぎる（${ups.length}個。GA4の上限は${limits.userProps}個）`);
+  for (const [name, value] of ups) {
+    if (name.length > limits.userPropName) add(`ユーザープロパティ名「${name}」が長すぎる（${name.length}文字。GA4の上限は${limits.userPropName}文字）`);
+    const s = String(value);
+    if (s.length > limits.userPropValue) add(`ユーザープロパティ「${name}」の値が長すぎる（${s.length}文字。GA4の上限は${limits.userPropValue}文字）`);
+  }
+  return { issues, tooLong };
+}
 
 const CLICK_EVENTS = new Set(['gtm.click', 'gtm.linkClick']);
 
@@ -72,17 +117,19 @@ function countByName(evs: ObservedEvent[]): Map<string, number> {
 }
 
 export function checkEvent(ev: ObservedEvent, wl: Whitelist | null, limits: Ga4Limits = ga4Limits()): { check: EventCheck; issues: Issue[] } {
-  const MAX_PARAM_VALUE = limits.paramValue;
+  // GA4 の上限はホワイトリストが無くても判定する（超えた分は GA4 側で失われるので）
+  const lim = limitIssues(ev, limits);
   if (!wl) {
     // ホワイトリスト未指定: 観測した内容を並べるだけ
-    const rows = Object.entries(ev.params).sort(([a], [b]) => a.localeCompare(b)).map(([name, value]) => ({ name, value, role: 'observed' as const, ok: true }));
-    return { check: { event: ev, known: true, rows }, issues: [] };
+    const rows = Object.entries(ev.params).sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, value]) => ({ name, value, role: 'observed' as const, ok: !lim.tooLong.has(name), note: lim.tooLong.get(name) }));
+    return { check: { event: ev, known: true, rows }, issues: lim.issues };
   }
   const spec = Object.hasOwn(wl.events, ev.name) ? wl.events[ev.name] : undefined;
-  const issues: Issue[] = [];
+  const issues: Issue[] = [...lim.issues];
   if (!spec) {
     issues.push({ level: 'ng', code: 'unknown_event', event: ev.name, message: `未登録のイベント名「${ev.name}」` });
-    const rows = Object.entries(ev.params).map(([name, value]) => ({ name, value, role: 'unlisted' as const, ok: false }));
+    const rows = Object.entries(ev.params).map(([name, value]) => ({ name, value, role: 'unlisted' as const, ok: false, note: lim.tooLong.get(name) }));
     return { check: { event: ev, known: false, rows }, issues };
   }
   const required = new Set(spec.required ?? []);
@@ -92,15 +139,17 @@ export function checkEvent(ev: ObservedEvent, wl: Whitelist | null, limits: Ga4L
   for (const [name, value] of Object.entries(ev.params)) {
     const role: ParamRole = required.has(name) ? 'required' : optional.has(name) ? 'optional' : global.has(name) ? 'global' : 'unlisted';
     let ok = role !== 'unlisted' || !!wl.allowUnlistedParams;
-    let note: string | undefined;
+    let note = lim.tooLong.get(name);
+    if (note) ok = false;
     if (role === 'unlisted' && !wl.allowUnlistedParams) {
       issues.push({ level: 'ng', code: 'unlisted_param', event: ev.name, message: `${ev.name}: 登録外のパラメータ「${name}」` });
     }
     const rule = spec.values && Object.hasOwn(spec.values, name) ? spec.values[name] : undefined;
     if (rule) {
       const s = String(value);
-      // 正規表現は監査対象が送った値に対して動かすので、GA4のパラメータ値の上限を超えるものは実行せずNGにする（ReDoS対策）
-      const tooLong = !Array.isArray(rule) && s.length > MAX_PARAM_VALUE;
+      // 正規表現は監査対象が送った値に対して動かすので、GA4のパラメータ値の上限を超えるものは実行しない（ReDoS対策）。
+      // 上限超えは limitIssues で over_limit として報告済み
+      const tooLong = lim.tooLong.has(name);
       // 100文字以内でも ^(a+)+$ のようなパターンは終わらなくなるので、正規表現は時間制限つきで動かす
       let regexError: string | undefined;
       let valid = false;
@@ -112,11 +161,7 @@ export function checkEvent(ev: ObservedEvent, wl: Whitelist | null, limits: Ga4L
         ok = false;
         note = regexError;
         issues.push({ level: 'ng', code: 'invalid_value', event: ev.name, message: `${ev.name}: 「${name}」の値を判定できない（${regexError}）` });
-      } else if (tooLong) {
-        ok = false;
-        note = `値が長すぎます（${s.length}文字。GA4の上限は${MAX_PARAM_VALUE}文字）`;
-        issues.push({ level: 'ng', code: 'invalid_value', event: ev.name, message: `${ev.name}: 「${name}」の値が長すぎる（${s.length}文字。GA4の上限は${MAX_PARAM_VALUE}文字）` });
-      } else if (!valid) {
+      } else if (!tooLong && !valid) {
         ok = false;
         note = Array.isArray(rule) ? `許可値: ${rule.join(', ')}` : `パターン: ${rule.pattern}`;
         issues.push({ level: 'ng', code: 'invalid_value', event: ev.name, message: `${ev.name}: 「${name}」の値「${s}」が許可されていない（${note}）` });
@@ -175,7 +220,7 @@ export function splitLateEvents(hold: RunResult, normals: RunResult[], windowMs:
 export interface JudgeOptions {
   /** クリックからこの時間(ms)以上後の dataLayer の push をきっかけに送られたイベントは、クリック由来とみなさない。0で無効 */
   clickWindowMs?: number;
-  /** GA4 360 のプロパティ（パラメータ値の上限が 500 文字になる） */
+  /** GA4 360 のプロパティ（パラメータ値 500 文字・1イベント100個・ユーザープロパティ100個になる） */
   ga360?: boolean;
 }
 
