@@ -91,6 +91,8 @@ async function startRun(project: Project, opts: { headed?: boolean; only?: numbe
   // 実行時に端末を選んだらその回だけ切り替える
   const config = resolveConfig({ ...project.config, ...(opts.device ? { device: opts.device } : {}) });
   config.storageState = project.session?.storageState;
+  // GA4 360 かどうかはプロパティ（＝プロジェクト）ごとに決まるので、プロジェクトの設定に従う。未分類は標準
+  config.ga360 = !!(project.groupId && (await getGroup(project.groupId))?.ga360);
   const meta: RunMeta = {
     id: newId(), projectId: project.id, projectName: project.name, url: config.url,
     startedAt: new Date().toISOString(), status: 'running', usedWhitelist: !!project.whitelist, device: config.device,
@@ -753,8 +755,12 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     if (!g) throw new HttpError(404, 'プロジェクトが見つかりません');
     if (m === 'GET') return send(res, 200, g);
     if (m === 'PUT') {
-      const b = await body<{ name?: string }>(req);
-      g.name = groupName(b.name);
+      const b = await body<{ name?: string; ga360?: boolean }>(req);
+      if ('name' in b) g.name = groupName(b.name);
+      if ('ga360' in b) {
+        if (typeof b.ga360 !== 'boolean') throw new HttpError(400, 'ga360 は true / false で指定してください');
+        g.ga360 = b.ga360;
+      }
       g.updatedAt = new Date().toISOString();
       await saveGroup(g);
       return send(res, 200, g);

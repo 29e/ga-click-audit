@@ -77,7 +77,7 @@ export async function runAuditWith(
 
     progress({ phase: 'report', done, total: jobs.length });
     const results: TargetResult[] = targets.map((t) =>
-      judge(t, runs.filter((x) => x.index === t.index).map((x) => x.r), whitelist, { clickWindowMs: config.clickWindowMs }));
+      judge(t, runs.filter((x) => x.index === t.index).map((x) => x.r), whitelist, { clickWindowMs: config.clickWindowMs, ga360: config.ga360 }));
 
     await mkdir(outputDir, { recursive: true });
     const html = renderReport({ config, results, overview: snap.overview, scenarios: snap.scenarios, skipped: mergeSkipped(snap.skipped, snap.scenarios), crops: snap.crops, startedAt, durationMs: Date.now() - startedAt.getTime(), observeOnly: !whitelist });

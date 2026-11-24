@@ -6,7 +6,7 @@
 import ExcelJS from 'exceljs';
 import type { AuditConfig, Whitelist } from './config.js';
 import { claudeGuideRows } from './claude-guide.js';
-import type { Issue, ParamRole, Status, TargetResult } from './judge.js';
+import { sentBeforePress, unusableRun, type Issue, type ParamRole, type Status, type TargetResult } from './judge.js';
 import type { ObservedEvent, RunResult } from './runner.js';
 import { whitelistToRows } from './whitelist-rows.js';
 import { mergeSkipped, type SkippedLike } from './skipped.js';
@@ -40,6 +40,8 @@ export interface AuditSettings {
   stubNavigation: boolean;
   blockSend: boolean;
   ignoreEvents: string[];
+  /** GA4 360 として判定したか（古い実行には無い＝標準） */
+  ga360?: boolean;
   targetSelector: string;
   targetExclude: string[];
   targetMax: number;
@@ -56,7 +58,7 @@ export interface AuditSettings {
 export function pickSettings(c: AuditConfig): AuditSettings {
   return {
     normalRuns: c.normalRuns, waitAfterClickMs: c.waitAfterClickMs, flushWaitMs: c.flushWaitMs, clickWindowMs: c.clickWindowMs, settleMs: c.settleMs,
-    stubNavigation: c.stubNavigation, blockSend: c.blockSend, ignoreEvents: c.ignoreEvents,
+    stubNavigation: c.stubNavigation, blockSend: c.blockSend, ignoreEvents: c.ignoreEvents, ga360: !!c.ga360,
     targetSelector: c.targets.selector, targetExclude: c.targets.exclude, targetMax: c.targets.max,
     allowHosts: c.network.allowHosts, allowUnsafeRequests: !!c.network.allowUnsafeRequests,
     excludeDangerous: c.excludeDangerous, excludeLogout: c.excludeLogout, viewport: c.viewport, userAgent: c.userAgent,
@@ -83,6 +85,7 @@ const ISSUE_LABEL: Record<Issue['code'], string> = {
   no_hit: '送信なし（gtm.clickもなし）',
   click_error: 'クリックできなかった',
   click_missed: 'クリックが別の要素に当たった',
+  target_changed: '要素が入れ替わっていた',
 };
 const MODE_LABEL: Record<RunResult['mode'], string> = { normal: '通常', hold: '遷移停止' };
 const ROLE_LABEL: Record<ParamRole, string> = { required: '必須', optional: '任意', global: '共通', unlisted: '登録外', observed: '観測' };
@@ -175,6 +178,7 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
     ['クリック後の受付時間', st.clickWindowMs ? `${st.clickWindowMs}ms（これより後の dataLayer.push で送られたイベントは判定外）` : '0（無効）'],
     ['読み込み後の待ち時間', `${st.settleMs}ms`],
     ['除外するイベント', st.ignoreEvents.join(', ')],
+    ['GA4のプロパティ', st.ga360 ? 'GA4 360（パラメータ値は500文字まで）' : '標準（パラメータ値は100文字まで）'],
     ['遷移先を空ページにする', yn(st.stubNavigation)],
     ['GA4への送信を止める', yn(st.blockSend)],
     ['クリック対象', st.targetSelector],
@@ -265,7 +269,7 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
       issueCount: r.issues.length,
       issues: clip(r.issues.map((i) => `[${LEVEL_LABEL[i.level]}] ${i.message}`).join('\n')),
       gtm: r.gtmClick ? 'あり' : 'なし',
-      other: clip([...new Set(r.otherEvents.map((e) => `${e.name}${e.lateTrigger ? '（クリック後の別のきっかけ）' : e.onOrigin ? '' : '（他）'}`))].join('\n')),
+      other: clip([...new Set(r.otherEvents.map((e) => `${e.name}${e.lateTrigger ? '（クリック後の別のきっかけ）' : e.beforePress ? '（押す前）' : e.onOrigin ? '' : '（他）'}`))].join('\n')),
       blocked: r.runs.reduce((a, x) => a + (x.blockedCount ?? 0), 0) || undefined,
       selector: clip(t.selector),
       linkTarget: t.linkTarget,
@@ -338,7 +342,7 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
 
   guide.columns = [{ key: 'k', width: 24 }, { key: 'v', width: 120 }];
   guide.addRow(['GAクリック監査の結果を Claude で分析するための指示']).font = { bold: true, size: 14 };
-  for (const g of claudeGuideRows({ observeOnly: !!input.observeOnly, hasWhitelist: !!input.whitelist, issueLabels: ISSUE_LABEL })) {
+  for (const g of claudeGuideRows({ observeOnly: !!input.observeOnly, hasWhitelist: !!input.whitelist, issueLabels: ISSUE_LABEL, ga360: !!input.settings?.ga360 })) {
     if ('h' in g) {
       guide.addRow([]);
       const row = guide.addRow([g.h]);
@@ -391,19 +395,23 @@ function addRunSheets(wb: ExcelJS.Workbook, results: TargetResult[]) {
     // 遷移停止モードで「クリック後の別のきっかけ」として外したイベント
     const late = new Map(r.otherEvents.filter((e) => e.lateTrigger).map((e) => [evKey(e), e.lateTrigger!]));
     const clicked = r.runs.filter((x) => !x.error);
-    const allMissed = clicked.length > 0 && clicked.every((x) => x.clickHit && !x.clickHit.ok);
+    const allMissed = clicked.length > 0 && clicked.every(unusableRun);
     const nth: Record<string, number> = {};
     for (const run of r.runs) {
       const n = (nth[run.mode] = (nth[run.mode] ?? 0) + 1);
       const base = { index: r.target.index, text, mode: MODE_LABEL[run.mode], run: n };
-      const click = run.error ? `失敗: ${run.error}` : !run.clickHit ? '' : run.clickHit.ok ? '届いた' : `別の要素に当たった: ${run.clickHit.on ?? ''}`;
+      const click = run.error ? `失敗: ${run.error}`
+        : run.targetChanged ? `要素が入れ替わっていた: ${run.targetChanged.href ?? '（リンクなし）'}`
+        : !run.clickHit ? '' : run.clickHit.ok ? '届いた' : `別の要素に当たった: ${run.clickHit.on ?? ''}`;
       const nav = clip(run.navigations.map((x) => (x.popup ? `[別タブ] ${x.url}` : x.url)).join('\n')) || undefined;
       const blocked = run.blockedCount ? clip(`${run.blockedCount}件: ${(run.blockedRequests ?? []).map((b) => `${b.method} ${b.url}`).join('\n')}`) : undefined;
       const use = (e: ObservedEvent) => {
         if (e.ignored) return '判定外（除外するイベント）';
         if (!e.onOrigin) return '判定外（遷移先のページ）';
-        if (allMissed) return '判定外（クリックが別の要素に当たった）';
+        if (sentBeforePress(run, e)) return '判定外（要素を押す前に送信）';
+        if (allMissed) return run.targetChanged ? '判定外（要素が入れ替わっていた）' : '判定外（クリックが別の要素に当たった）';
         if (run.mode === 'hold' && late.has(evKey(e))) return `判定外（クリック後の別のきっかけ: ${late.get(evKey(e))}）`;
+        if (run.targetChanged) return '判定外（この回は要素が入れ替わっていた）';
         if (run.clickHit && !run.clickHit.ok) return '判定外（この回はクリックが外れた）';
         return run.mode === 'hold' ? '判定の基準' : '欠損の比較に使用';
       };

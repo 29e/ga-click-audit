@@ -256,4 +256,12 @@ export const CLICK_PROBE_JS = `(el) => {
     try { if (window.__gaAuditReport) window.__gaAuditReport({ kind: 'clickHit', ok, on: ok ? undefined : describe(e.target), docId: window.__gaAuditDocId }); } catch (err) {}
   };
   window.addEventListener('click', onClick, true);
+  // 押し始め。これより前の送信（要素が画面に入ったときの表示計測等）はクリックが原因ではない
+  const presses = ['pointerdown', 'mousedown', 'touchstart'];
+  const onPress = (e) => {
+    if (!e.isTrusted) return;
+    presses.forEach((t) => window.removeEventListener(t, onPress, true));
+    try { if (window.__gaAuditReport) window.__gaAuditReport({ kind: 'press', docId: window.__gaAuditDocId }); } catch (err) {}
+  };
+  presses.forEach((t) => window.addEventListener(t, onPress, true));
 }`;

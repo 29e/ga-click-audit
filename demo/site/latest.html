@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>デモ: 読み込むたびに変わる新着一覧</title>
+<script src="mini-gtm.js"></script>
+</head>
+<body>
+<p>新着記事の一覧。読み込むたびに中身が入れ替わる（同じ位置に別の記事が来る）</p>
+<ul>
+  <li><a id="latest" data-ga-event="select_content">新着記事</a></li>
+  <li><a href="next.html?fixed=1" data-ga-event="select_content" data-ga-params='{"content_type":"article","item_id":"F1"}'>いつもの記事</a></li>
+</ul>
+<script>
+var id = 'N' + Math.random().toString(36).slice(2, 8);
+var a = document.getElementById('latest');
+a.href = 'next.html?id=' + id;
+a.setAttribute('data-ga-params', JSON.stringify({ content_type: 'article', item_id: id }));
+</script>
+</body>
+</html>

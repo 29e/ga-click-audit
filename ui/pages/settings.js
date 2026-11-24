@@ -203,6 +203,7 @@ export function settingsTab(root, p, { groupId = null } = {}) {
           field('クリック由来とみなす時間 (ms)', f.clickWindow, 'これより後のカルーセル・タイマー等で送られたイベントは判定外。0で無効'),
           field('使うブラウザ', f.browser)),
         field('判定から外すイベント', f.ignore, 'カンマ区切り'),
+        h('div', { class: 'small muted' }, 'GA4 360 かどうか（パラメータ値の上限 500 文字）は、プロジェクトのページで選びます。未分類の設定は標準（100 文字）で判定します'),
         h('div', { class: 'grid-2' }, field('dataLayer の変数名', f.dl), field('UAを直接指定', f.ua, 'アプリ内Webview等で特別なUAが要るとき', { badge: '任意' })),
         vpBox),
       p ? h('section', { class: 'card' }, h('div', { class: 'card-body spread' },

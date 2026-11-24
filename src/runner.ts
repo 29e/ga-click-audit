@@ -46,6 +46,8 @@ export interface ObservedEvent {
    * 通常モードでは見られなかったイベント。その「きっかけ」の説明（例: "trEventBe（1058ms）"）。判定には使わない
    */
   lateTrigger?: string;
+  /** 要素を押し始める前に送られた（表示計測など。判定には使わない）。judge が判定外に入れるときに付ける */
+  beforePress?: boolean;
 }
 
 export interface DataLayerEntry { t: number; entry: any }
@@ -68,6 +70,10 @@ export interface RunResult {
   dataLayer: DataLayerEntry[];
   /** クリックがその要素に届いたか（click が起きなかった・調べられなかったときは無い） */
   clickHit?: ClickHit;
+  /** 要素を押し始めた時刻（記録開始からのms。最初の pointerdown / mousedown / touchstart）。これより前の送信はクリック由来でない */
+  pressT?: number;
+  /** 押す直前に見た要素のリンク先が、一覧を作ったときと違った（新着一覧の入れ替わり等）。押したのは別の要素 */
+  targetChanged?: { href: string | null };
   /** 記録中に遮断した GET/HEAD 以外のリクエスト（network.allowUnsafeRequests が false のとき） */
   blockedRequests?: BlockedRequest[];
   /** 遮断した総数（blockedRequests は先頭だけ保存する） */
@@ -134,6 +140,7 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
     /** クリック後にメインタブで新しいドキュメントが読み込まれた回数 */
     docEpoch: 0,
     clickHit: undefined as ClickHit | undefined,
+    pressT: undefined as number | undefined,
   };
   cfg.collect.pathPatterns.forEach((p) => new RegExp(p)); // 読めないパターンはここで止める
   // パスは監査対象側が決めるので、時間制限つきで当てる（ReDoS対策）。時間切れは「GA4送信ではない」扱い
@@ -181,6 +188,10 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
         const size = json?.length ?? 0;
         const entry = json === undefined ? { __truncated: true, size: 0 } : size > MAX_DL_JSON ? { __truncated: true, size } : p.entry;
         state.dataLayer.push({ t: Date.now() - state.clickAt, entry });
+      } else if (p.kind === 'press') {
+        // 押し始め（クリックしたタブのクリックしたドキュメントの最初の1件）。'hit' と同じ binding を通るので、順番は送信と前後しない
+        if (!isMain || src.page !== state.mainPage || state.pressT !== undefined || p.docId !== state.originDocId) return;
+        state.pressT = Date.now() - state.clickAt;
       } else if (p.kind === 'clickHit') {
         // クリックしたタブのクリックしたドキュメントからの最初の1件だけ受ける
         if (!isMain || src.page !== state.mainPage || state.clickHit || p.docId !== state.originDocId || typeof p.ok !== 'boolean') return;
@@ -476,6 +487,7 @@ export async function snapshot(browser: Browser, cfg: AuditConfig, opts: { crops
 export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target, mode: Mode): Promise<RunResult> {
   const s = await openSession(browser, cfg, mode);
   let error: string | undefined;
+  let targetChanged: RunResult['targetChanged'];
   try {
     await gotoAndSettle(s.page, cfg);
     if (target.scenarioIndex !== undefined) {
@@ -487,6 +499,11 @@ export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target
     }
     const loc = s.page.locator(target.selector).first();
     await loc.scrollIntoViewIfNeeded({ timeout: 5_000 });
+    // 一覧を作ったときと同じ要素か（新着一覧などは読み込むたびに中身が入れ替わり、同じセレクタで別の記事を押してしまう）
+    if (target.href !== undefined) {
+      const href = await loc.getAttribute('href', { timeout: 1_000 }).catch(() => undefined);
+      if (href !== undefined && (href ?? undefined) !== target.href) targetChanged = { href };
+    }
     // クリック前にたまっている送信（読み込み時のイベント等）を先に吐き出させ、クリック由来と混ざらないようにする
     if (cfg.flushWaitMs > 0) {
       await s.page.evaluate(`(${FLUSH_JS})()`);
@@ -542,6 +559,8 @@ export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target
   const rawHits = hits.map((h) => ({ url: h.url, body: h.body, t: h.t, sources: [...h.sources].sort() }));
   return { mode, error, rawHits, navigations: s.state.navigations, events, dataLayer: s.state.dataLayer,
     ...(s.state.clickHit ? { clickHit: s.state.clickHit } : {}),
+    ...(s.state.pressT !== undefined ? { pressT: s.state.pressT } : {}),
+    ...(targetChanged ? { targetChanged } : {}),
     ...(s.state.blockedCount ? { blockedRequests: s.state.blocked, blockedCount: s.state.blockedCount } : {}) };
 }
 

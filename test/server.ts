@@ -94,6 +94,28 @@ try {
   });
   const put = (id: string, body: unknown) => fetch(`${B}/api/projects/${id}`, { method: 'PUT', headers: json, body: JSON.stringify(body) });
   const mk = async (config: unknown) => (await (await fetch(`${B}/api/projects`, { method: 'POST', headers: json, body: JSON.stringify({ name: 't', config }) })).json());
+  await test('GA4 360: プロジェクトで選ぶと、中の設定の実行に効く（未分類・既定は標準）', async () => {
+    const list = await (await fetch(`${B}/api/projects`)).json();
+    const p = list[0];
+    assert.ok(p.groupId, 'デモの設定はプロジェクトに入っている');
+    const putG = (b: unknown) => fetch(`${B}/api/groups/${p.groupId}`, { method: 'PUT', headers: json, body: JSON.stringify(b) });
+    assert.equal((await putG({ ga360: 'yes' })).status, 400);
+    const before = await (await fetch(`${B}/api/groups/${p.groupId}`)).json();
+    const g = await (await putG({ ga360: true })).json();
+    assert.equal(g.ga360, true);
+    assert.equal(g.name, before.name, '名前を送らなければ名前は変わらない');
+    const run = await (await fetch(`${B}/api/projects/${p.id}/runs`, { method: 'POST', headers: json, body: JSON.stringify({ only: [2] }) })).json();
+    let meta: any;
+    for (let i = 0; i < 240; i++) {
+      meta = await (await fetch(`${B}/api/runs/${run.id}`)).json();
+      if (meta.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert.equal(meta.status, 'done', meta.error);
+    const results = JSON.parse(await readFile(path.join(data, 'runs', run.id, 'results.json'), 'utf8'));
+    assert.equal(results.settings.ga360, true);
+    await putG({ ga360: false });
+  });
   await test('シナリオ: 実行前の確認は、クリックせずに対象一覧を返し、未保存の設定でも試せる', async () => {
     const base = { url: `${B}/demo-site/scenario.html`, settleMs: 200, waitAfterClickMs: 500, flushWaitMs: 300 };
     const pr = await mk(base);

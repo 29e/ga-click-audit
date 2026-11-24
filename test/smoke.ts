@@ -10,7 +10,7 @@ import YAML from 'yaml';
 import { runAuditWith } from '../src/audit.js';
 import { resolveConfig, type Whitelist } from '../src/config.js';
 import { filterStorageState, registrableDomain } from '../src/session-filter.js';
-import { checkEvent, judge } from '../src/judge.js';
+import { checkEvent, ga4Limits, judge } from '../src/judge.js';
 import { parseCollect } from '../src/collect.js';
 import { initScript } from '../src/browser-scripts.js';
 import { mergeBodilessHits } from '../src/runner.js';
@@ -356,6 +356,47 @@ try {
     // clickWindowMs: 0 で除外をやめると、従来どおり誤って欠損・重複になる
     const off = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4791/autoplay.html', ...quick, clickWindowMs: 0 }), whitelist: null, outputDir: path.join(out, 'autoplay-off') }, { log: () => {}, only: [byText['記事へ'].target.index] });
     assert.deepEqual(off.results[0].issues.map((i) => i.code).sort(), ['duplicate', 'lost_on_navigation']);
+  });
+  await test('要素を押す前に送られたイベント（表示計測）は判定に使わない', async () => {
+    const r = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4791/shelf.html', ...quick }), whitelist: null, outputDir: path.join(out, 'shelf') }, { log: () => {} });
+    const d = r.results.find((x) => x.target.text === 'ドラマ1')!;
+    assert.deepEqual(d.issues.map((i) => i.code), []);
+    assert.deepEqual(d.checks.map((c) => c.event.name), ['select_content']);
+    assert.ok(d.runs.every((x) => typeof x.pressT === 'number'), '押し始めの時刻を記録している');
+    assert.ok(d.otherEvents.some((e) => e.name === 'view_item_list' && e.beforePress), '表示計測は「押す前」として判定外に入る');
+  });
+  await test('押す前の送信が回によって出たり出なかったりしても、遷移で欠損にしない', async () => {
+    const ev = (name: string, t: number) => ({ name, params: {}, userProps: {}, t, sources: ['network' as const], onOrigin: true, ignored: false });
+    const run = (mode: 'normal' | 'hold', events: ReturnType<typeof ev>[], pressT?: number) => ({ mode, rawHits: [], navigations: [], events, dataLayer: [], ...(pressT === undefined ? {} : { pressT }) });
+    const target = { index: 1, selector: 'a', text: 'x' } as any;
+    // 遷移停止モードでだけ、押す前（26ms）に表示計測が出た。押し始めは40ms
+    const r = judge(target, [run('normal', [ev('click', 60)], 40), run('hold', [ev('imp', 26), ev('click', 60)], 40)], null);
+    assert.deepEqual(r.issues.map((i) => i.code), []);
+    assert.deepEqual(r.checks.map((c) => c.event.name), ['click']);
+    assert.deepEqual(r.otherEvents.map((e) => [e.name, e.beforePress]), [['imp', true]]);
+    // 押し始めが分からない回（古い結果など）は今までどおり
+    const old = judge(target, [run('normal', [ev('click', 60)]), run('hold', [ev('imp', 26), ev('click', 60)])], null);
+    assert.deepEqual(old.issues.map((i) => i.code), ['lost_on_navigation']);
+  });
+  await test('一覧を作ったときと押したときで要素が入れ替わっていたら、その送信を判定に使わない', async () => {
+    const r = await runAuditWith({ config: resolveConfig({ url: 'http://127.0.0.1:4791/latest.html', ...quick }), whitelist: null, outputDir: path.join(out, 'latest') }, { log: () => {} });
+    const byText = Object.fromEntries(r.results.map((x) => [x.target.text, x]));
+    const changed = byText['新着記事'];
+    assert.deepEqual(changed.issues.map((i) => i.code), ['target_changed']);
+    assert.equal(changed.status, 'warn');
+    assert.equal(changed.checks.length, 0, '押したのは別の記事なので判定に使わない');
+    assert.ok(changed.runs.every((x) => x.targetChanged && x.targetChanged.href !== changed.target.href));
+    assert.deepEqual(byText['いつもの記事'].issues.map((i) => i.code), []);
+    assert.ok(byText['いつもの記事'].runs.every((x) => !x.targetChanged));
+  });
+  await test('GA4 360 ではパラメータ値の上限を500文字にする', async () => {
+    const w: Whitelist = { events: { e: { required: ['p'], values: { p: { pattern: '^x+$' } } } } };
+    const ev = (n: number) => ({ name: 'e', params: { p: 'x'.repeat(n) }, userProps: {}, t: 0, sources: ['network' as const], onOrigin: true, ignored: false });
+    assert.deepEqual(checkEvent(ev(135), w).issues.map((i) => i.code), ['invalid_value']);
+    assert.match(checkEvent(ev(135), w).issues[0].message, /上限は100文字/);
+    assert.deepEqual(checkEvent(ev(135), w, ga4Limits(true)).issues, []);
+    assert.match(checkEvent(ev(501), w, ga4Limits(true)).issues[0].message, /上限は500文字/);
+    assert.equal(resolveConfig({ url: 'https://example.com/' }).ga360, false);
   });
   await test('遅れた push の後でも、通常モードで送られていたイベント（まとめ送信）は判定に残す', async () => {
     const ev = (name: string, t: number, params: Record<string, string> = {}) => ({ name, params, userProps: {}, t, sources: ['network' as const], onOrigin: true, ignored: false });

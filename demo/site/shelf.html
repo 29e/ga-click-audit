@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>デモ: 表示計測つきの棚</title>
+<script src="mini-gtm.js"></script>
+</head>
+<body>
+<p>棚に指（マウス）が乗ると表示計測（インプレッション）を送るページ。押す前に送られるので、クリックのイベントではない</p>
+<section id="shelf">
+  <a href="next.html?drama=1" data-ga-event="select_content" data-ga-params='{"content_type":"drama","item_id":"D1"}'>ドラマ1</a>
+</section>
+<script>
+// GTM の「要素の表示」トリガーの代わり。実際のサイトでは、クリックの直前に要素が画面に入ったときに送られる
+document.getElementById('shelf').addEventListener('pointerover', function () {
+  window.dataLayer.push({ event: 'gtm.elementVisibility' });
+  navigator.sendBeacon('/g/collect?v=2&tid=G-DEMO000000&cid=1234567890.1700000000&_s=800&en=view_item_list&ep.item_list_name=shelf');
+}, { once: true });
+</script>
+</body>
+</html>

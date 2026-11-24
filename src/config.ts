@@ -55,6 +55,11 @@ export interface AuditConfig {
   blockSend: boolean;
   /** 判定対象から外すイベント名（自動収集イベント等） */
   ignoreEvents: string[];
+  /**
+   * true: 対象のプロパティが GA4 360。パラメータ値の上限を 500 文字（標準は 100 文字）として判定する。
+   * 送信の中身からは 360 かどうか分からないので、ここで指定する
+   */
+  ga360: boolean;
   viewport: { width: number; height: number };
   locale: string;
   headless: boolean;
@@ -160,6 +165,7 @@ const DEFAULTS: Omit<AuditConfig, 'url' | 'whitelist'> = {
   concurrency: 4,
   blockSend: true,
   ignoreEvents: ['page_view', 'user_engagement', 'session_start', 'first_visit', 'scroll'],
+  ga360: false,
   viewport: { width: 1280, height: 800 },
   locale: 'ja-JP',
   headless: true,

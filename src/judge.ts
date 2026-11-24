@@ -18,7 +18,8 @@ export interface Issue {
     | 'no_hit_gtm_click'     // gtm.click は出たが GA4 送信なし
     | 'no_hit'               // gtm.click も GA4 送信もなし
     | 'click_error'          // クリックできなかった
-    | 'click_missed';        // クリックが別の要素に当たった（押した瞬間に要素が動いた等）
+    | 'click_missed'         // クリックが別の要素に当たった（押した瞬間に要素が動いた等）
+    | 'target_changed';      // 一覧を作ったときと押したときで、同じセレクタの要素が別物になっていた（新着一覧等）
   message: string;
   event?: string;
 }
@@ -42,14 +43,27 @@ export interface TargetResult {
   runs: RunResult[];
 }
 
-/** GA4 のパラメータ値の上限（文字数） */
-const MAX_PARAM_VALUE = 100;
+/**
+ * GA4 の収集の上限。標準と GA4 360 で違う（360 はパラメータ値 500 文字・1イベント100個）。
+ * 送信の中身からはプロパティが 360 かどうか分からないので、設定（ga360）で切り替える
+ */
+export interface Ga4Limits { paramValue: number; paramsPerEvent: number }
+export const ga4Limits = (ga360?: boolean): Ga4Limits => (ga360 ? { paramValue: 500, paramsPerEvent: 100 } : { paramValue: 100, paramsPerEvent: 25 });
 
 const CLICK_EVENTS = new Set(['gtm.click', 'gtm.linkClick']);
 
 export const DEFAULT_CLICK_WINDOW_MS = 500;
 
-const relevant = (r: RunResult) => r.events.filter((e) => e.onOrigin && !e.ignored);
+/**
+ * 要素を押し始める前（pointerdown 等より前）に送られたイベントか。クリックが原因ではありえない。
+ * Playwright はクリックの直前に要素を画面に入れるので、表示計測（GTM の要素の表示トリガー等）がそこで送られることがある
+ */
+export const sentBeforePress = (r: RunResult, e: ObservedEvent) => r.pressT !== undefined && e.t < r.pressT;
+
+const relevant = (r: RunResult) => r.events.filter((e) => e.onOrigin && !e.ignored && !sentBeforePress(r, e));
+
+/** その回の送信を、この要素の判定に使えない（クリックが外れた・押したのは別の要素だった） */
+export const unusableRun = (r: RunResult) => !!(r.clickHit && !r.clickHit.ok) || !!r.targetChanged;
 
 function countByName(evs: ObservedEvent[]): Map<string, number> {
   const m = new Map<string, number>();
@@ -57,7 +71,8 @@ function countByName(evs: ObservedEvent[]): Map<string, number> {
   return m;
 }
 
-export function checkEvent(ev: ObservedEvent, wl: Whitelist | null): { check: EventCheck; issues: Issue[] } {
+export function checkEvent(ev: ObservedEvent, wl: Whitelist | null, limits: Ga4Limits = ga4Limits()): { check: EventCheck; issues: Issue[] } {
+  const MAX_PARAM_VALUE = limits.paramValue;
   if (!wl) {
     // ホワイトリスト未指定: 観測した内容を並べるだけ
     const rows = Object.entries(ev.params).sort(([a], [b]) => a.localeCompare(b)).map(([name, value]) => ({ name, value, role: 'observed' as const, ok: true }));
@@ -160,6 +175,8 @@ export function splitLateEvents(hold: RunResult, normals: RunResult[], windowMs:
 export interface JudgeOptions {
   /** クリックからこの時間(ms)以上後の dataLayer の push をきっかけに送られたイベントは、クリック由来とみなさない。0で無効 */
   clickWindowMs?: number;
+  /** GA4 360 のプロパティ（パラメータ値の上限が 500 文字になる） */
+  ga360?: boolean;
 }
 
 export function judge(target: Target, runs: RunResult[], wl: Whitelist | null, opts: JudgeOptions = {}): TargetResult {
@@ -180,8 +197,17 @@ export function judge(target: Target, runs: RunResult[], wl: Whitelist | null, o
       message: `クリックがこの要素ではなく ${on || '別の要素'} に当たった（${missed.length}/${clicked.length} 回）→ 押した瞬間に要素が動いた（カルーセル等）か、画面の外にある。手で確認してください`,
     });
   }
-  // 全部の回で外れたら、送信の有無やパラメータはこの要素の判定に使えない
-  const allMissed = clicked.length > 0 && missed.length === clicked.length;
+  // 一覧を作ったときと押したときで、同じセレクタの要素が別物だった回（新着一覧が入れ替わった等）
+  const changed = clicked.filter((r) => r.targetChanged);
+  if (changed.length) {
+    const now = [...new Set(changed.map((r) => r.targetChanged!.href ?? '（リンクなし）'))].join(', ');
+    issues.push({
+      level: 'warn', code: 'target_changed',
+      message: `押すときにはこの位置の要素が入れ替わっていた（リンク先 ${target.href ?? ''} → ${now}、${changed.length}/${clicked.length} 回）→ 新着一覧など、読み込むたびに中身が変わる場所。この回の送信は別の要素のものなので判定に使っていない。手で確認してください`,
+    });
+  }
+  // 全部の回で外れた（か入れ替わっていた）ら、送信の有無やパラメータはこの要素の判定に使えない
+  const allMissed = clicked.length > 0 && clicked.every(unusableRun);
 
   // 基準 = 遷移停止モードで観測した内容（失敗していたら通常モードの和集合で代用）
   const split = hold && !hold.error ? splitLateEvents(hold, normals, opts.clickWindowMs ?? DEFAULT_CLICK_WINDOW_MS) : null;
@@ -217,7 +243,7 @@ export function judge(target: Target, runs: RunResult[], wl: Whitelist | null, o
     const key = ev.name + JSON.stringify(ev.params);
     if (seen.has(key)) continue;
     seen.add(key);
-    const r = checkEvent(ev, wl);
+    const r = checkEvent(ev, wl, ga4Limits(opts.ga360));
     checks.push(r.check);
     issues.push(...r.issues);
   }
@@ -229,7 +255,12 @@ export function judge(target: Target, runs: RunResult[], wl: Whitelist | null, o
       : { level: 'warn', code: 'no_hit', message: 'GA4送信なし・gtm.click もなし → GTMのクリックリスナーが動いていない' });
   }
 
-  const otherEvents = [...((hold ?? runs[0])?.events.filter((e) => !e.onOrigin || e.ignored) ?? []), ...(split?.late ?? []), ...(allMissed ? observed : [])];
+  const ref = hold ?? runs[0];
+  const otherEvents = [
+    ...(ref?.events.filter((e) => !e.onOrigin || e.ignored) ?? []),
+    ...(ref?.events.filter((e) => e.onOrigin && !e.ignored && sentBeforePress(ref, e)).map((e) => ({ ...e, beforePress: true })) ?? []),
+    ...(split?.late ?? []), ...(allMissed ? observed : []),
+  ];
   const navigations = [...new Set(runs.flatMap((r) => r.navigations.map((n) => (n.popup ? `[別タブ] ${n.url}` : n.url))))];
   const status: Status = issues.some((i) => i.level === 'ng') ? 'ng' : issues.some((i) => i.level === 'warn') ? 'warn' : 'ok';
   return { target, status, issues, checks, otherEvents, gtmClick, navigations, runs };

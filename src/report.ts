@@ -39,7 +39,7 @@ function eventTable(r: TargetResult): string {
 
 function others(evs: ObservedEvent[]): string {
   if (!evs.length) return '';
-  const why = (e: ObservedEvent) => e.lateTrigger ? `（クリック後の別のきっかけ ${esc(e.lateTrigger)} の後に送信）` : e.onOrigin ? '' : '（遷移先）';
+  const why = (e: ObservedEvent) => e.lateTrigger ? `（クリック後の別のきっかけ ${esc(e.lateTrigger)} の後に送信）` : e.beforePress ? '（押す前に送信）' : e.onOrigin ? '' : '（遷移先）';
   return `<div class="muted small">判定外: ${evs.map((e) => `${esc(e.name)}${why(e)}`).join(', ')}</div>`;
 }
 
