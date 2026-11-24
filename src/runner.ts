@@ -310,13 +310,19 @@ async function checkLogin(page: Page, cfg: AuditConfig) {
 }
 
 async function gotoAndSettle(page: Page, cfg: AuditConfig) {
-  const res = await page.goto(cfg.url, { waitUntil: 'load', timeout: 30_000 });
-  const status = res?.status() ?? 0;
-  if (status === 401) {
-    throw new PageLoadError(cfg.auth?.basic
-      ? 'Basic認証に失敗しました（401）。ユーザー名・パスワード・送信先オリジンを確認してください'
-      : 'このページはBasic認証が必要です（401）。設定で認証情報を入れてください');
+  const authError = () => new PageLoadError(cfg.auth?.basic
+    ? 'Basic認証に失敗しました（401）。ユーザー名・パスワード・送信先オリジンを確認してください'
+    : 'このページはBasic認証が必要です（401）。設定で認証情報を入れてください');
+  let res;
+  try {
+    res = await page.goto(cfg.url, { waitUntil: 'load', timeout: 30_000 });
+  } catch (e: any) {
+    // Google Chrome / Edge（channel 指定）は、認証情報なしの 401 を応答として返さず、この例外にする（Playwright の Chromium は 401 を返す）
+    if (/ERR_INVALID_AUTH_CREDENTIALS/.test(String(e?.message))) throw authError();
+    throw e;
   }
+  const status = res?.status() ?? 0;
+  if (status === 401) throw authError();
   if (status >= 400) throw new PageLoadError(`ページを開けませんでした（HTTP ${status}）: ${cfg.url}`);
   await page.waitForTimeout(cfg.settleMs);
   await checkLogin(page, cfg);

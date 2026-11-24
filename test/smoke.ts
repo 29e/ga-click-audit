@@ -263,6 +263,16 @@ try {
       config: resolveConfig({ url: 'http://127.0.0.1:4792/index.html', ...quick }), whitelist: wl, outputDir: path.join(out, 'auth-none'),
     }, { log: () => {} }), /Basic認証が必要/);
   });
+  await test('Basic認証: Google Chrome でも「認証が必要」「認証に失敗」で止まる（Chrome は 401 を例外にする）', async () => {
+    const hasChrome = await chromium.launch({ channel: 'chrome' }).then((b) => b.close().then(() => true), () => false);
+    if (!hasChrome) { console.log('  （Google Chrome が無いので省略）'); return; }
+    await assert.rejects(runAuditWith({
+      config: resolveConfig({ url: 'http://127.0.0.1:4792/index.html', ...quick, browser: 'chrome' }), whitelist: wl, outputDir: path.join(out, 'auth-none-chrome'),
+    }, { log: () => {} }), /Basic認証が必要/);
+    await assert.rejects(runAuditWith({
+      config: resolveConfig({ url: 'http://127.0.0.1:4792/index.html', ...quick, browser: 'chrome', auth: { basic: { username: 'x', password: 'wrong' } } }), whitelist: wl, outputDir: path.join(out, 'auth-bad-chrome'),
+    }, { log: () => {} }), /Basic認証に失敗/);
+  });
   await test('端末: PC / iPhone / Android で UA・画面幅・タッチが切り替わる', async () => {
     const browser = await chromium.launch();
     try {
