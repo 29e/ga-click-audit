@@ -31,20 +31,27 @@ export async function crawlListPage(root, { projectId: fromProjectId, groupId: f
     loginCheck: h('input', { type: 'text', placeholder: '例: .user-name' }),
     loginUrlPattern: h('input', { type: 'text', placeholder: '例: /login' }),
     loginUrl: h('input', { type: 'url', placeholder: '省略時は開始URL' }),
+    device: h('div', { class: 'seg', role: 'radiogroup', 'aria-label': '端末' }),
   };
+  // 端末: 引き継ぐ設定があればその端末を初期値にする（手で選んだらそのまま）
+  let device = (projects.find((p) => p.id === fromProjectId)?.config.device) || 'pc';
+  let deviceTouched = false;
+  const drawDevice = () => f.device.replaceChildren(...Object.entries(DEVICE).map(([v, l]) =>
+    h('button', { type: 'button', role: 'radio', 'aria-checked': String(device === v), class: device === v ? 'on' : '',
+      onclick: () => { device = v; deviceTouched = true; drawDevice(); drawLogin(); } }, icon(v === 'pc' ? 'desktop' : 'phone'), l)));
   const projOf = (id) => projects.find((p) => p.id === id);
   let lastAutoUrl = '';
   const syncProject = () => {
     const p = projOf(f.project.value);
     // URLが空か、前に自動で入れたURLのままなら、引き継ぐ設定のURLに入れ替える
     if (p && (!f.url.value.trim() || f.url.value.trim() === lastAutoUrl)) { f.url.value = p.config.url; lastAutoUrl = p.config.url; }
+    if (!deviceTouched) { device = (p && p.config.device) || 'pc'; drawDevice(); }
     inherit.replaceChildren(...(p ? [icon('key'), h('div', {},
       h('b', {}, `「${p.name}」から引き継ぎます: `),
-      `端末（${DEVICE[p.config.device || 'pc']}）`,
+      'クリック対象のセレクタ',
       p.config.auth && p.config.auth.basic ? '・Basic認証' : '',
       p.session ? '・保存したログイン状態' : '',
-      p.config.network && p.config.network.allowHosts && p.config.network.allowHosts.length ? '・通信を許可するホスト' : '',
-      '・クリック対象のセレクタ')] : []));
+      p.config.network && p.config.network.allowHosts && p.config.network.allowHosts.length ? '・通信を許可するホスト' : '')] : []));
     inherit.style.display = p ? '' : 'none';
     // ログインの設定は、まだ手で変えていなければ引き継ぐ設定のものに入れ替える
     if (!loginTouched) {
@@ -63,12 +70,14 @@ export async function crawlListPage(root, { projectId: fromProjectId, groupId: f
   let login = null;
   const loginBox = h('div');
   const loginBody = () => ({ url: f.loginUrl.value.trim(), checkSelector: f.loginCheck.value.trim(), loginUrlPattern: f.loginUrlPattern.value.trim() });
-  const sessionLine = (s) => h('div', { class: 'small muted' }, `${fmtDate(s.savedAt, true)} 保存（${DEVICE[s.device] || s.device}） ・ Cookie ${s.cookies}件 ・ ${s.domains.join(', ') || 'ドメインなし'}`);
+  const sessionLine = (s) => h('div', {},
+    h('div', { class: 'small muted' }, `${fmtDate(s.savedAt, true)} 保存（${DEVICE[s.device] || s.device}） ・ Cookie ${s.cookies}件 ・ ${s.domains.join(', ') || 'ドメインなし'}`),
+    (s.device || 'pc') !== device ? h('div', { class: 'small warn-note' }, icon('alert'), ` ${DEVICE[s.device] || s.device} で保存したログイン状態です。${DEVICE[device]} で巡回するとログインが切れるサイトがあります（ログインし直すと ${DEVICE[device]} で保存します）`) : null);
   async function startLogin() {
     if (!validate()) { toast('先に開始URLなどを直してください', 'error'); return; }
     try {
       if (login) await api('DELETE', `/api/crawl-logins/${login.id}`).catch(() => {});
-      login = await api('POST', '/api/crawl-logins', { url: f.url.value.trim(), projectId: f.project.value || undefined, login: loginBody() });
+      login = await api('POST', '/api/crawl-logins', { url: f.url.value.trim(), projectId: f.project.value || undefined, login: loginBody(), device });
     } catch (e) { toast(e.message, 'error'); login = null; }
     drawLogin();
   }
@@ -152,6 +161,7 @@ export async function crawlListPage(root, { projectId: fromProjectId, groupId: f
         groupId: f.group.value || undefined,
         login: loginBody(),
         loginId: login && login.session ? login.id : undefined,
+        device,
         options: {
           maxPages: Number(f.maxPages.value), maxDepth: Number(f.maxDepth.value), samplesPerPattern: Number(f.samples.value),
           minVariants: Number(f.minVariants.value), include: lines(f.include.value), exclude: lines(f.exclude.value),
@@ -191,6 +201,8 @@ export async function crawlListPage(root, { projectId: fromProjectId, groupId: f
         field('設定を引き継ぐ', f.project, 'Basic認証・ログイン状態・端末を、既存の監査の設定から使います', { badge: '任意' }),
         inherit,
         field('開始URL', f.url, 'このURLと同じホストのページだけをたどります'),
+        h('div', { class: 'field' }, h('span', { class: 'field-label' }, '端末'), f.device,
+          h('small', { class: 'field-hint' }, 'この端末の UA・画面サイズで開きます。スマホだけのページ・メニューを集めるときは iPhone / Android に。結果から作る監査の設定もこの端末になります')),
         field('作った設定を入れるプロジェクト', f.group, '結果から監査の設定を作るとき、このプロジェクトに入れます'))),
     h('div', { class: 'card' },
       h('div', { class: 'card-head' }, h('div', {}, h('h2', {}, 'ログイン'), h('div', { class: 'desc' }, 'ログインしないと見られないページも集めるときだけ'))),

@@ -151,7 +151,14 @@ function configForUrl(base: Project | null, url: string): { config: AuditConfig;
   return { config, droppedAuth };
 }
 
-async function startCrawl(b: { url?: string; projectId?: string; groupId?: string; options?: Partial<CrawlOptions>; login?: LoginConfig; loginId?: string }): Promise<CrawlMeta> {
+/** 巡回画面で選んだ端末（PC / iPhone / Android）。指定なしなら引き継ぐ設定の端末（無ければ PC） */
+function applyCrawlDevice(config: AuditConfig, device: unknown) {
+  if (device === undefined || device === null || device === '') return;
+  if (!isDevice(device)) throw new HttpError(400, '端末は pc / iphone / android のどれかです');
+  config.device = device;
+}
+
+async function startCrawl(b: { url?: string; projectId?: string; groupId?: string; options?: Partial<CrawlOptions>; login?: LoginConfig; loginId?: string; device?: string }): Promise<CrawlMeta> {
   if (busy()) throw new HttpError(409, '別の監査（または対象の確認・サイトの巡回）を実行中です。終わるか中止してから実行してください');
   const base = b.projectId ? await getProject(b.projectId) : null;
   if (b.projectId && !base) throw new HttpError(404, '引き継ぐ設定が見つかりません');
@@ -159,6 +166,7 @@ async function startCrawl(b: { url?: string; projectId?: string; groupId?: strin
   const url = String(b.url ?? '').trim() || base?.config.url || '';
   if (!url) throw new HttpError(400, '開始URLを入れてください');
   const { config, droppedAuth } = configForUrl(base, url);
+  applyCrawlDevice(config, b.device);
   config.login = loginFrom(b.login, base);
   // 巡回画面で保存したログイン状態があれば、引き継ぐ設定のものより優先する
   let session: SavedSession | undefined = base?.session;
@@ -251,6 +259,8 @@ async function projectsFromCrawl(meta: CrawlMeta, r: CrawlResult, picked: string
     const now = new Date().toISOString();
     const config: ProjectConfig = base ? structuredClone(base.config) : {};
     config.url = pat.representative;
+    // 巡回した端末で見つけたページなので、作る設定もその端末にする（スマホ専用のページ・作りの違いがあるため）
+    if (meta.device) config.device = meta.device;
     // 巡回画面で入れたログインの設定（空にしたときは null）で上書きする
     if (meta.login !== undefined) { if (meta.login) config.login = meta.login; else delete config.login; }
     const basic = config.auth?.basic;
@@ -351,12 +361,14 @@ interface CrawlLogin { config: AuditConfig; session?: SavedSession; timer: NodeJ
 const crawlLogins = new Map<string, CrawlLogin>();
 const CRAWL_LOGIN_TTL = 2 * 60 * 60_000;
 
-async function startCrawlLogin(b: { url?: string; projectId?: string; login?: LoginConfig }) {
+async function startCrawlLogin(b: { url?: string; projectId?: string; login?: LoginConfig; device?: string }) {
   const base = b.projectId ? await getProject(b.projectId) : null;
   if (b.projectId && !base) throw new HttpError(404, '引き継ぐ設定が見つかりません');
   const url = String(b.url ?? '').trim() || base?.config.url || '';
   if (!url) throw new HttpError(400, '先に開始URLを入れてください');
   const { config } = configForUrl(base, url);
+  // ログイン状態は端末（UA）ごとに切れることがあるので、巡回と同じ端末でログインする
+  applyCrawlDevice(config, b.device);
   config.login = loginFrom(b.login, base);
   config.storageState = undefined;
   const id = newId();
@@ -686,7 +698,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   }
 
   if (p === '/api/crawl-logins' && m === 'POST') {
-    const b = await body<{ url?: string; projectId?: string; login?: LoginConfig }>(req);
+    const b = await body<{ url?: string; projectId?: string; login?: LoginConfig; device?: string }>(req);
     return send(res, 201, await startCrawlLogin(b));
   }
   if ((mm = p.match(/^\/api\/crawl-logins\/([a-f0-9]+)(?:\/(save|cancel))?$/))) {
@@ -708,7 +720,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   }
   if (p === '/api/crawls' && m === 'GET') return send(res, 200, (await listCrawls()).map(withCrawlLive));
   if (p === '/api/crawls' && m === 'POST') {
-    const b = await body<{ url?: string; projectId?: string; groupId?: string; options?: Partial<CrawlOptions>; login?: LoginConfig; loginId?: string }>(req);
+    const b = await body<{ url?: string; projectId?: string; groupId?: string; options?: Partial<CrawlOptions>; login?: LoginConfig; loginId?: string; device?: string }>(req);
     return send(res, 201, await startCrawl(b));
   }
   if ((mm = p.match(/^\/api\/crawls\/([a-f0-9]+)$/))) {

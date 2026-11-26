@@ -276,6 +276,34 @@ try {
     }
     assert.ok(c.log.some((l: string) => l.includes('認証情報は使いません')), c.log.join('\n'));
   });
+  await test('巡回: 端末（iPhone / Android）を選んで巡回し、作る設定もその端末にする。引き継ぐ設定の端末より優先', async () => {
+    const post = (u: string, b: unknown) => fetch(`${B}${u}`, { method: 'POST', headers: json, body: JSON.stringify(b) });
+    assert.equal((await post('/api/crawls', { url: `${B}/demo-site/index.html`, device: 'ipad', options: { maxPages: 1 } })).status, 400);
+    assert.equal((await post('/api/crawl-logins', { url: `${B}/demo-site/index.html`, device: 'ipad' })).status, 400);
+    const base = await (await post('/api/projects', { name: 'PCの元', config: { url: `${B}/demo-site/index.html`, device: 'pc' } })).json();
+    const c0 = await (await post('/api/crawls', { projectId: base.id, device: 'iphone', options: { maxPages: 2, delayMs: 0, sitemap: false, ignoreQuery: true } })).json();
+    assert.equal(c0.device, 'iphone');
+    let c: any;
+    for (let i = 0; i < 240; i++) {
+      c = await (await fetch(`${B}/api/crawls/${c0.id}`)).json();
+      if (c.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert.equal(c.status, 'done', c.error);
+    assert.equal(c.device, 'iphone');
+    const { created } = await (await post(`/api/crawls/${c0.id}/projects`, { patterns: ['/demo-site/index.html'] })).json();
+    const raw = JSON.parse(await readFile(path.join(data, 'projects', `${created[0].id}.json`), 'utf8'));
+    assert.equal(raw.config.device, 'iphone');
+    // 指定しなければ引き継ぐ設定の端末
+    const c1 = await (await post('/api/crawls', { projectId: base.id, options: { maxPages: 1, delayMs: 0, sitemap: false } })).json();
+    assert.equal(c1.device, 'pc');
+    for (let i = 0; i < 120; i++) { if ((await (await fetch(`${B}/api/crawls/${c1.id}`)).json()).status !== 'running') break; await new Promise((r) => setTimeout(r, 500)); }
+    // ログイン用のブラウザも選んだ端末で開き、保存した状態にその端末が付く
+    const l0 = await (await post('/api/crawl-logins', { url: `${B}/demo-site/index.html`, device: 'android' })).json();
+    const l1 = await (await post(`/api/crawl-logins/${l0.id}/save`, {})).json();
+    assert.equal(l1.session.device, 'android');
+    await fetch(`${B}/api/crawl-logins/${l0.id}`, { method: 'DELETE' });
+  });
   await test('巡回画面でログイン: 保存したログイン状態で会員ページを巡回し、作る設定にもログインの設定と状態を写す', async () => {
     const post = (u: string, b: unknown) => fetch(`${B}${u}`, { method: 'POST', headers: json, body: JSON.stringify(b) });
     const login = { url: `${B}/demo-site/login.html?auto=1`, checkSelector: '.user-name', loginUrlPattern: 'login\\.html' };
