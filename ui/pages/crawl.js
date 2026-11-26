@@ -1,6 +1,6 @@
 // サイトの巡回: リンクをたどってページを集め、監査すべきURLパターン（同じ作りのページのまとまり）を洗い出す
 import { h, icon, api, toast, confirmDialog, every, onLeave, field, setFieldError, refreshProjects, runStatusChip, fmtDate, fmtDur, fmtSec, DEVICE, state, groupOf, projectsIn } from '../lib.js';
-import { crumbs } from './common.js';
+import { crumbs, checkCell, pickableRow } from './common.js';
 
 const lines = (s) => s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
 
@@ -333,9 +333,9 @@ export async function crawlPage(root, id) {
     };
     const rows = () => tbody.replaceChildren(...pats.filter((p) => !onlyUncovered || !p.projects.length).map((p) => {
       const cb = h('input', { type: 'checkbox', checked: picked.has(p.pattern), 'aria-label': p.pattern });
-      cb.addEventListener('change', () => { if (cb.checked) picked.add(p.pattern); else picked.delete(p.pattern); sync(); });
-      return h('tr', {},
-        h('td', {}, cb),
+      cb.addEventListener('change', () => { if (cb.checked) picked.add(p.pattern); else picked.delete(p.pattern); cb.closest('tr')?.classList.toggle('picked', cb.checked); sync(); });
+      return pickableRow(h('tr', { class: picked.has(p.pattern) ? 'picked' : '' },
+        checkCell(cb),
         h('td', {},
           h('code', { class: 'nowrap' }, p.pattern),
           p.mixed ? h('div', {}, h('span', { class: 'chip st-warn', title: '開いたページどうしの作りが違います。別のテンプレートが混ざっているかもしれません' }, icon('alert'), '作りがばらつく')) : null,
@@ -348,7 +348,7 @@ export async function crawlPage(root, id) {
         h('td', { class: 'num' }, p.targets ?? h('span', { class: 'muted', title: 'このパターンのページは開いていません' }, '—')),
         h('td', {}, p.projects.length
           ? p.projects.map((pr) => h('div', {}, h('a', { href: `#/p/${pr.id}` }, icon('check'), ' ', pr.name)))
-          : h('span', { class: 'chip st-warn' }, '設定なし')));
+          : h('span', { class: 'chip st-warn' }, '設定なし'))), cb);
     }));
     all.addEventListener('change', () => {
       for (const p of pats.filter((x) => !onlyUncovered || !x.projects.length)) { if (all.checked) picked.add(p.pattern); else picked.delete(p.pattern); }
@@ -395,8 +395,8 @@ export async function crawlPage(root, id) {
           h('div', {}, h('h2', {}, '監査すべきURLパターン'),
             h('div', { class: 'desc' }, ':num は数字、:id は数字を含むID、* は同じ形の別々の語（記事の名前など）。代表のURLは、開いたページのうちクリック対象が最も多いものです')),
           h('label', { class: 'check' }, filter, '設定の無いものだけ表示')),
-        h('div', { class: 'card-body flush table-wrap' }, h('table', {},
-          h('thead', {}, h('tr', {}, h('th', {}, all), h('th', {}, 'パターン'), h('th', { class: 'num nowrap' }, 'ページ'), h('th', {}, '代表のURL'), h('th', { class: 'num nowrap', title: 'クリック対象の数' }, '要素'), h('th', { class: 'nowrap' }, '監査の設定'))),
+        h('div', { class: 'card-body flush table-wrap' }, h('table', { class: 'pick-table' },
+          h('thead', {}, h('tr', {}, checkCell(all, 'th'), h('th', {}, 'パターン'), h('th', { class: 'num nowrap' }, 'ページ'), h('th', {}, '代表のURL'), h('th', { class: 'num nowrap', title: 'クリック対象の数' }, '要素'), h('th', { class: 'nowrap' }, '監査の設定'))),
           tbody)),
         h('div', { class: 'card-body spread' },
           h('div', { class: 'small muted' }, c.projectName ? `「${c.projectName}」の設定・ホワイトリスト・ログイン状態を写して作ります` : c.loginSource ? 'URLと、巡回に使ったログインの設定・状態を入れた設定を作ります（ほかは既定値）' : 'URLだけを入れた設定を作ります（あとで設定画面で変えられます）',

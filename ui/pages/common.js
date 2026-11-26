@@ -1,11 +1,11 @@
 // ページ間で使う部品
-import { h, icon, api, toast, tag, DEVICE, DEVICE_ICON, refreshProjects, state, onLeave } from '../lib.js';
+import { h, icon, api, toast, tag, DEVICE, DEVICE_ICON, refreshProjects, state, onLeave, fetchStatus } from '../lib.js';
 
 export async function startRun(projectId, opts = {}) {
   try {
-    await api('POST', `/api/projects/${projectId}/runs`, opts);
-    toast('監査を開始しました');
-    state.running = { projectId };
+    const r = await api('POST', `/api/projects/${projectId}/runs`, opts);
+    toast(r && r.queued ? `ほかの監査が終わりしだい始めます（順番待ち ${r.queued}番目）` : '監査を開始しました');
+    await fetchStatus().catch(() => {});
     await refreshProjects();
     return true;
   } catch (e) { toast(e.message, 'error'); return false; }
@@ -130,4 +130,21 @@ export function excelMenu(runId) {
       h('hr'),
       h('div', { class: 'small muted', style: 'padding:6px 10px;max-width:260px' }, 'Google スプレッドシートで使うときは、ダウンロードしたファイルを Google ドライブにアップロードして開いてください。')));
   return menu;
+}
+
+// ---- 表の選択列: セル全体と行のどこを押しても選べるようにする ----
+// セル全体を label にして、小さなチェックボックスを狙わなくてよくする
+export function checkCell(cb, tag = 'td') {
+  return h(tag, { class: 'cb-cell' }, h('label', { class: 'cb-hit' }, cb));
+}
+// 行の空いたところを押しても切り替える（リンク・ボタン・入力欄や、文字を選んでいるときは除く）
+export function pickableRow(tr, cb) {
+  tr.classList.add('pickable');
+  tr.addEventListener('click', (e) => {
+    if (e.target.closest('a, button, input, select, textarea, label, summary, details')) return;
+    if (String(window.getSelection() || '').trim()) return;
+    cb.checked = !cb.checked;
+    cb.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  return tr;
 }

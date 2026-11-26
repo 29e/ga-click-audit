@@ -43,12 +43,48 @@ class HttpError extends Error {
 
 // ---------------- 実行中の監査 ----------------
 
-interface Live { phase: Phase; done: number; total: number; log: string[]; ctrl: AbortController }
+interface Live { projectId: string; phase: Phase; done: number; total: number; log: string[]; ctrl: AbortController }
 const live = new Map<string, Live>();
 /** 実行前の確認（対象の一覧づくり）の最中。ブラウザを1つ使うので、監査とは同時にしない */
 let previewing = false;
-/** 監査・対象の確認・巡回のどれかを実行中（ブラウザを使う作業は1つずつ） */
-const busy = () => live.size > 0 || previewing || crawlLive.size > 0;
+/** 監査・対象の確認・巡回のどれかを実行中・実行待ち（対象の確認・巡回は、ほかの作業と同時にしない） */
+const busy = () => live.size > 0 || runQueue.length > 0 || previewing || crawlLive.size > 0;
+
+/** 監査を同時に走らせる上限（1つの監査がブラウザを1つ使う）。超えた分は順番待ちにする */
+const MAX_PARALLEL = Math.max(1, Math.min(8, Number(process.env.GA_AUDIT_MAX_PARALLEL) || 3));
+interface RunOpts { headed?: boolean; only?: number[]; device?: DeviceChoice }
+interface QueuedRun { projectId: string; projectName: string; opts: RunOpts; queuedAt: string }
+const runQueue: QueuedRun[] = [];
+const runningProjectIds = () => new Set([...live.values()].map((l) => l.projectId));
+
+/**
+ * 監査を始めるか、上限に達していれば順番待ちに入れる。
+ * 同じ設定がすでに実行中・待ちなら断る（同じ設定の結果が入り混じらないように）。
+ */
+async function startOrQueue(project: Project, opts: RunOpts): Promise<{ meta?: RunMeta; queued?: number }> {
+  if (previewing || crawlLive.size > 0) throw new HttpError(409, '対象の確認・サイトの巡回を実行中です。終わってから実行してください');
+  if (opts.device !== undefined && !isDevice(opts.device)) throw new HttpError(400, '端末は pc / iphone / android のどれかです');
+  if (runningProjectIds().has(project.id)) throw new HttpError(409, `「${project.name}」はすでに実行中です`);
+  if (runQueue.some((q) => q.projectId === project.id)) throw new HttpError(409, `「${project.name}」はすでに実行を待っています`);
+  if (live.size < MAX_PARALLEL && runQueue.length === 0) return { meta: await startRun(project, opts) };
+  runQueue.push({ projectId: project.id, projectName: project.name, opts, queuedAt: new Date().toISOString() });
+  return { queued: runQueue.length };
+}
+
+/** 空きができたら、待っている監査を順に始める（設定が消えた・始められないものは飛ばす） */
+let draining = false;
+async function drainQueue() {
+  if (draining) return;
+  draining = true;
+  try {
+    while (live.size < MAX_PARALLEL && runQueue.length) {
+      const q = runQueue.shift()!;
+      const pr = await getProject(q.projectId).catch(() => null);
+      if (!pr) continue;
+      try { await startRun(pr, q.opts); } catch (e: any) { console.error(`待っていた監査「${q.projectName}」を始められませんでした: ${e?.message ?? e}`); }
+    }
+  } finally { draining = false; }
+}
 
 /**
  * クリックする要素の一覧を、実際にクリックせずに作る（実行前の確認・シナリオを「試す」）。
@@ -85,9 +121,8 @@ async function previewTargets(project: Project, override?: ProjectConfig) {
   }
 }
 
-async function startRun(project: Project, opts: { headed?: boolean; only?: number[]; device?: DeviceChoice }): Promise<RunMeta> {
-  if (busy()) throw new HttpError(409, '別の監査（または対象の確認・サイトの巡回）を実行中です。終わるか中止してから実行してください');
-  if (opts.device !== undefined && !isDevice(opts.device)) throw new HttpError(400, '端末は pc / iphone / android のどれかです');
+/** 監査を今すぐ始める（上限・重複の確かめは startOrQueue で済ませてから呼ぶ） */
+async function startRun(project: Project, opts: RunOpts): Promise<RunMeta> {
   // 実行時に端末を選んだらその回だけ切り替える
   const config = resolveConfig({ ...project.config, ...(opts.device ? { device: opts.device } : {}) });
   config.storageState = project.session?.storageState;
@@ -98,7 +133,7 @@ async function startRun(project: Project, opts: { headed?: boolean; only?: numbe
     startedAt: new Date().toISOString(), status: 'running', usedWhitelist: !!project.whitelist, device: config.device,
   };
   await saveRunMeta(meta);
-  const l: Live = { phase: 'starting', done: 0, total: 0, log: [], ctrl: new AbortController() };
+  const l: Live = { projectId: project.id, phase: 'starting', done: 0, total: 0, log: [], ctrl: new AbortController() };
   live.set(meta.id, l);
   const log = (m: string) => { l.log.push(`${new Date().toLocaleTimeString('ja-JP')} ${m}`); if (l.log.length > 500) l.log.shift(); };
   (async () => {
@@ -119,6 +154,7 @@ async function startRun(project: Project, opts: { headed?: boolean; only?: numbe
       await saveRunMeta(meta).catch(() => {});
       await writeFile(path.join(runDir(meta.id), 'log.txt'), l.log.join('\n')).catch(() => {});
       live.delete(meta.id);
+      void drainQueue();
     }
   })();
   return meta;
@@ -690,11 +726,42 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
 
   // ---- API ----
   if (p === '/api/status' && m === 'GET') {
-    const id = [...live.keys()][0];
-    const meta = id ? await getRunMeta(id) : null;
+    const metas = (await Promise.all([...live.keys()].map((id) => getRunMeta(id)))).filter((x): x is RunMeta => !!x).map(withLive);
     const cid = [...crawlLive.keys()][0];
     const cmeta = cid ? await getCrawlMeta(cid) : null;
-    return send(res, 200, { dataDir: DATA_DIR, running: meta ? withLive(meta) : null, crawling: cmeta ? withCrawlLive(cmeta) : null, platform: process.platform });
+    return send(res, 200, {
+      dataDir: DATA_DIR,
+      runs: metas, // 実行中の監査（同時に複数）
+      running: metas[0] ?? null, // 互換: 1件目
+      queued: runQueue.map((q) => ({ projectId: q.projectId, projectName: q.projectName, device: q.opts.device, queuedAt: q.queuedAt })),
+      maxParallel: MAX_PARALLEL,
+      crawling: cmeta ? withCrawlLive(cmeta) : null, platform: process.platform,
+    });
+  }
+
+  // 選んだ設定をまとめて実行（上限を超えた分は順番待ち）
+  if (p === '/api/runs/batch' && m === 'POST') {
+    const b = await body<{ ids?: string[]; device?: DeviceChoice }>(req);
+    const ids = [...new Set(Array.isArray(b.ids) ? b.ids.map(String) : [])];
+    if (!ids.length) throw new HttpError(400, '実行する設定を選んでください');
+    if (b.device !== undefined && !isDevice(b.device)) throw new HttpError(400, '端末は pc / iphone / android のどれかです');
+    const out = { started: [] as string[], queued: [] as string[], skipped: [] as { name: string; reason: string }[] };
+    for (const id of ids) {
+      const pr = await getProject(id);
+      if (!pr) { out.skipped.push({ name: id, reason: '設定が見つかりません' }); continue; }
+      try {
+        const r = await startOrQueue(pr, { device: b.device });
+        (r.meta ? out.started : out.queued).push(pr.name);
+      } catch (e: any) { out.skipped.push({ name: pr.name, reason: String(e?.message ?? e) }); }
+    }
+    return send(res, 200, out);
+  }
+
+  // 順番待ちの取り消し（projectId なしで全部）
+  if ((mm = p.match(/^\/api\/queue(?:\/([a-f0-9]+))?$/)) && m === 'DELETE') {
+    const before = runQueue.length;
+    for (let i = runQueue.length - 1; i >= 0; i--) if (!mm[1] || runQueue[i].projectId === mm[1]) runQueue.splice(i, 1);
+    return send(res, 200, { removed: before - runQueue.length });
   }
 
   if (p === '/api/crawl-logins' && m === 'POST') {
@@ -889,8 +956,11 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     if (!pr) throw new HttpError(404, '設定が見つかりません');
     if (m === 'GET') return send(res, 200, (await listRuns(pr.id)).map(withLive));
     if (m === 'POST') {
-      const b = await body<{ headed?: boolean; only?: number[]; device?: DeviceChoice }>(req);
-      try { return send(res, 201, await startRun(pr, b)); } catch (e: any) {
+      const b = await body<RunOpts>(req);
+      try {
+        const r = await startOrQueue(pr, b);
+        return r.meta ? send(res, 201, r.meta) : send(res, 202, { queued: r.queued });
+      } catch (e: any) {
         if (e instanceof HttpError) throw e;
         throw new HttpError(400, e.message);
       }

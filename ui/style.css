@@ -130,8 +130,17 @@ textarea { min-height: 84px; font-family: var(--mono); font-size: 12px; resize: 
 .field-error { display: none; color: var(--danger); font-size: 12px; margin-top: 4px; }
 .field.invalid input, .field.invalid textarea, .field.invalid select { border-color: var(--danger); }
 .field.invalid .field-error { display: block; }
-.check { display: inline-flex; gap: 8px; align-items: flex-start; cursor: pointer; font-size: 13px; }
-.check input { margin-top: 3px; }
+.check { display: inline-flex; gap: 10px; align-items: flex-start; cursor: pointer; font-size: 13px; padding: 6px 10px; margin: -6px -10px; border-radius: var(--radius-sm); transition: background .12s; }
+.check:hover { background: var(--sunken); }
+.check input { margin-top: 1px; }
+/* チェックボックスは大きめにして押しやすく */
+input[type=checkbox] { width: 18px; height: 18px; margin: 0; flex: none; cursor: pointer; accent-color: var(--accent); vertical-align: middle; }
+/* 表の選択列: セル全体を押せる */
+th.cb-cell, td.cb-cell { padding: 0; width: 44px; }
+.cb-hit { display: flex; align-items: center; justify-content: center; padding: 9px 12px; min-height: 40px; cursor: pointer; }
+.url-table tbody tr.pickable, .pick-table tbody tr.pickable { cursor: pointer; }
+.url-table tbody tr.pickable:hover td, .pick-table tbody tr.pickable:hover td { background: var(--surface-2); }
+.url-table tbody tr.pickable.picked:hover td, .pick-table tbody tr.pickable.picked:hover td { background: var(--accent-soft); }
 .switch { display: inline-flex; gap: 10px; align-items: center; cursor: pointer; font-weight: 600; }
 .switch input { appearance: none; width: 34px; height: 20px; border-radius: 999px; background: var(--line-strong); position: relative; cursor: pointer; transition: background .15s; flex: none; margin: 0; }
 .switch input::after { content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform .15s; box-shadow: 0 1px 2px rgba(0,0,0,.2); }
@@ -149,6 +158,7 @@ textarea { min-height: 84px; font-family: var(--mono); font-size: 12px; resize: 
 .chip.rs-error { background: var(--st-ng-soft); } .chip.rs-error .icon { color: var(--st-ng); }
 .chip.rs-done .icon { color: var(--st-ok); }
 .chip.rs-cancelled .icon { color: var(--muted); }
+.chip.rs-queued { background: var(--sunken); } .chip.rs-queued .icon { color: var(--muted); }
 .chip.rs-running { background: var(--accent-soft); } .chip.rs-running .icon { color: var(--accent); }
 
 /* ---------- 数値タイル ---------- */
@@ -382,7 +392,8 @@ th.num { text-align: right; }
 .stat-btn.on { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .bulkbar:empty { display: none; }
 .bulkbar select { width: auto; }
-.url-table tr.picked td { background: var(--accent-soft); }
+.bulk-sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
+.url-table tr.picked td, .pick-table tr.picked td { background: var(--accent-soft); }
 .url-table .url-cell { max-width: 460px; }
 .url-table .url-name { font-weight: 600; }
 .url-table .url-text { word-break: break-all; }

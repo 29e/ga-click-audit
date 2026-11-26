@@ -1,8 +1,8 @@
 // プロジェクトのページ: 中の監査の設定（URL）の一覧。絞り込み・まとめて移動・実行
 // gid が null なら「未分類」（どのプロジェクトにも入っていない設定）
-import { h, icon, api, state, toast, confirmDialog, promptDialog, refreshProjects, onStateChange, onLeave, summaryChips, runStatusChip, fmtAgo, statusOf, STATUS_ORDER, lastDone, projectsIn, DEVICE, DEVICE_ICON, tag } from '../lib.js';
+import { h, icon, api, state, toast, confirmDialog, promptDialog, refreshProjects, onStateChange, onLeave, summaryChips, runStatusChip, fmtAgo, statusOf, STATUS_ORDER, lastDone, projectsIn, DEVICE, DEVICE_ICON, tag, runOf, isQueued, isBusy, fetchStatus } from '../lib.js';
 import { miniTrend } from '../chart.js';
-import { crumbs, runButton } from './common.js';
+import { crumbs, runButton, checkCell, pickableRow, confirmRun } from './common.js';
 
 const STATUS_LABEL = { all: 'すべて', ng: 'NG', warn: '要確認', ok: 'OK', none: '未実行' };
 
@@ -73,7 +73,7 @@ export async function groupPage(root, gid) {
       bulk),
     h('div', { class: 'card-body flush table-wrap' }, h('table', { class: 'url-table' },
       h('thead', {}, h('tr', {},
-        h('th', { style: 'width:28px' }, all), h('th', {}, '名前・URL'), h('th', { class: 'nowrap' }, '端末'),
+        checkCell(all, 'th'), h('th', {}, '名前・URL'), h('th', { class: 'nowrap' }, '端末'),
         h('th', { class: 'nowrap' }, '最新の結果'), h('th', { class: 'nowrap' }, '推移'), h('th', { class: 'nowrap' }, '最終実行'), h('th', {}))),
       tbody)));
   const emptyBox = h('div');
@@ -117,24 +117,60 @@ export async function groupPage(root, gid) {
   const row = (p) => {
     const lr = p.lastRun;
     const ld = lastDone(p);
-    const running = state.running && state.running.projectId === p.id;
+    const running = !!runOf(p.id);
+    const queued = isQueued(p.id);
     const dev = p.config.device || 'pc';
     const cb = h('input', { type: 'checkbox', checked: picked.has(p.id), 'aria-label': `${p.name} を選ぶ` });
     cb.addEventListener('change', () => { if (cb.checked) picked.add(p.id); else picked.delete(p.id); render(); });
-    return h('tr', { class: picked.has(p.id) ? 'picked' : '' },
-      h('td', {}, cb),
+    return pickableRow(h('tr', { class: picked.has(p.id) ? 'picked' : '' },
+      checkCell(cb),
       h('td', { class: 'url-cell' },
         h('a', { href: `#/p/${p.id}`, class: 'url-name' }, p.name),
         h('div', { class: 'small muted url-text' }, p.config.url || '—')),
       h('td', { class: 'nowrap' }, tag(DEVICE[dev], DEVICE_ICON[dev]),
         p.session ? h('span', { title: 'ログイン保存済み', class: 'muted' }, ' ', icon('key')) : null),
       h('td', { class: 'nowrap' },
-        running ? runStatusChip('running') : lr && lr.status !== 'done' ? runStatusChip(lr.status) : null,
-        ld ? summaryChips(ld.summary) : (!running ? h('span', { class: 'small muted' }, '未実行') : null)),
+        running ? runStatusChip('running') : queued ? h('span', { class: 'chip rs-queued' }, icon('clock'), '順番待ち') : lr && lr.status !== 'done' ? runStatusChip(lr.status) : null,
+        ld ? summaryChips(ld.summary) : (!running && !queued ? h('span', { class: 'small muted' }, '未実行') : null)),
       h('td', {}, miniTrend(p.recentRuns || [])),
       h('td', { class: 'nowrap small muted' }, lr ? fmtAgo(lr.startedAt) : '—'),
-      h('td', { class: 'actions nowrap' }, running ? null : runButton(p, { size: 'sm', disabled: !!state.running, onStarted: render })));
+      h('td', { class: 'actions nowrap' }, running ? null
+        : queued ? h('button', { class: 'btn ghost sm', title: '順番待ちから外す', onclick: () => cancelQueued(p) }, '待ちを取り消す')
+          : runButton(p, { size: 'sm', onStarted: render }))), cb);
   };
+
+  async function cancelQueued(p) {
+    try { await api('DELETE', `/api/queue/${p.id}`); await fetchStatus(); render(); } catch (e) { toast(e.message, 'error'); }
+  }
+
+  // 選んだ設定をまとめて実行する（同時に走らせる上限を超えた分は、サーバーが順番待ちにする）
+  async function runPicked(device, btn) {
+    const list = [...picked].map((id) => state.projects.find((x) => x.id === id)).filter(Boolean);
+    const todo = list.filter((p) => !isBusy(p.id));
+    if (!todo.length) { toast('選んだURLは、すべて実行中か順番待ちです', 'error'); return; }
+    const needCheck = todo.filter((p) => p.session && p.config.confirmBeforeRun !== false).length;
+    const ok = await confirmDialog({
+      title: `${todo.length}件の監査を実行しますか？`,
+      body: `同時に ${state.maxParallel} 件まで並べて実行し、残りは順番に始めます。`
+        + (list.length > todo.length ? `（実行中・順番待ちの ${list.length - todo.length} 件は除きます）` : '')
+        + (needCheck ? `ログイン状態を保存してある ${needCheck} 件は、先に1件ずつクリックする要素を確認します。` : ''),
+      ok: '実行',
+    });
+    if (!ok) return;
+    btn.disabled = true;
+    try {
+      // 実行前の確認（対象の一覧づくり）はブラウザを使うので、まとめて始める前に1件ずつ済ませる
+      const ids = [];
+      for (const p of todo) if (await confirmRun(p)) ids.push(p.id);
+      if (!ids.length) { btn.disabled = false; return; }
+      const r = await api('POST', '/api/runs/batch', { ids, device });
+      toast([r.started.length ? `${r.started.length}件の監査を始めました` : '', r.queued.length ? `${r.queued.length}件は順番待ちです` : ''].filter(Boolean).join('。') || '始められた監査はありません');
+      for (const s of r.skipped) toast(`${s.name}: ${s.reason}`, 'error');
+      picked.clear();
+      await fetchStatus().catch(() => {});
+      await refreshProjects();
+    } catch (e) { toast(e.message, 'error'); btn.disabled = false; }
+  }
 
   function drawBulk() {
     if (!picked.size) { bulk.replaceChildren(); return; }
@@ -160,8 +196,14 @@ export async function groupPage(root, gid) {
         toast(`${r.moved}件を「${name}」へ移しました`);
       } catch (e) { toast(e.message, 'error'); }
     } }, icon('chevron'), '移す');
+    const runDev = h('select', { 'aria-label': 'まとめて実行する端末', title: '端末（この実行だけ切り替え）' },
+      h('option', { value: '' }, '各設定の端末'),
+      Object.entries(DEVICE).map(([v, l]) => h('option', { value: v }, l)));
+    const runBtn = h('button', { class: 'btn primary', onclick: () => runPicked(runDev.value || undefined, runBtn) }, icon('play'), 'まとめて実行');
     bulk.replaceChildren(h('div', { class: 'row' },
-      h('b', { class: 'small' }, `${picked.size}件を選択中`), dest, moveBtn,
+      h('b', { class: 'small' }, `${picked.size}件を選択中`),
+      h('div', { class: 'btn-group' }, runBtn, runDev),
+      h('span', { class: 'bulk-sep' }), dest, moveBtn,
       h('button', { class: 'btn ghost sm', onclick: () => { picked.clear(); render(); } }, '選択を外す')));
   }
 

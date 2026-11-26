@@ -35,6 +35,7 @@ export async function api(method, path, body) {
 // ---- アイコン（16px・線画） ----
 const P = {
   play: '<path d="M5 3.5v9l7.5-4.5z" fill="currentColor" stroke="none"/>',
+  clock: '<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3l2 1.5"/>',
   stop: '<rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" stroke="none"/>',
   plus: '<path d="M8 3v10M3 8h10"/>',
   trash: '<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"/>',
@@ -174,7 +175,20 @@ export const isDirty = () => !!(dirtyCheck && dirtyCheck());
 
 // ---- 共有の状態（サイドバーと各ページで使う） ----
 // projects = 監査の設定（1URLずつ）、groups = それをまとめるプロジェクト
-export const state = { projects: [], groups: [], running: null, crawling: null, listeners: new Set() };
+export const state = { projects: [], groups: [], runs: [], queued: [], maxParallel: 3, crawling: null, listeners: new Set() };
+// 監査は同時に複数走る（上限を超えた分は順番待ち）
+export const runOf = (projectId) => state.runs.find((r) => r.projectId === projectId) || null;
+export const isQueued = (projectId) => state.queued.some((q) => q.projectId === projectId);
+export const isBusy = (projectId) => !!runOf(projectId) || isQueued(projectId);
+/** 実行中・順番待ちの監査と巡回を取り直す */
+export async function fetchStatus() {
+  const s = await api('GET', '/api/status');
+  state.runs = s.runs || (s.running ? [s.running] : []);
+  state.queued = s.queued || [];
+  state.maxParallel = s.maxParallel || state.maxParallel;
+  state.crawling = s.crawling;
+  return s;
+}
 export async function refreshProjects() {
   try { [state.projects, state.groups] = await Promise.all([api('GET', '/api/projects'), api('GET', '/api/groups')]); } catch { /* 無視 */ }
   for (const fn of state.listeners) fn();

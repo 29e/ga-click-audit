@@ -1,5 +1,5 @@
 // ホーム: プロジェクトごとの最新結果（URLが多くても見渡せるよう、URLごとではなくプロジェクトごとに出す）
-import { h, icon, api, state, refreshProjects, fmtAgo, onStateChange, toast, statusOf, STATUS_ORDER, projectsIn } from '../lib.js';
+import { h, icon, api, state, refreshProjects, fmtAgo, onStateChange, toast, statusOf, STATUS_ORDER, projectsIn, runOf } from '../lib.js';
 import { newGroup } from './group.js';
 
 export async function homePage(root) {
@@ -37,7 +37,7 @@ export async function homePage(root) {
 
   const card = ({ gid, name, list }) => {
     const n = (k) => list.filter((p) => statusOf(p) === k).length;
-    const running = state.running && list.some((p) => p.id === state.running.projectId);
+    const running = list.some((p) => runOf(p.id));
     const last = list.map((p) => p.lastRun).filter(Boolean).sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
     const seg = (k, label) => (n(k) ? h('div', { class: `seg-${k}`, style: `flex:${n(k)}`, title: `${label} ${n(k)}件` }) : null);
     const legend = (k, label, ic) => h('span', { class: `chip st-${k}` }, icon(ic), label, h('b', {}, n(k)));

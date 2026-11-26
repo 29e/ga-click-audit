@@ -1,5 +1,5 @@
 // 管理画面の入口: 全体の枠（サイドバー・実行中バナー）とページ切り替え
-import { h, icon, api, state, refreshProjects, runCleanups, isDirty, confirmDialog, toast, devOf, DEVICE, PHASES, statusOf, projectsIn, groupOf } from './lib.js';
+import { h, icon, api, state, refreshProjects, runCleanups, isDirty, confirmDialog, toast, devOf, DEVICE, PHASES, statusOf, projectsIn, groupOf, runOf, fetchStatus } from './lib.js';
 import { homePage } from './pages/home.js';
 import { projectPage } from './pages/project.js';
 import { runPage } from './pages/run.js';
@@ -22,7 +22,7 @@ function renderSidebar() {
   const link = (href, ic, label, active, extra) => h('a', { href, class: `side-link ${active ? 'active' : ''}` }, ic, h('span', { class: 'name' }, label), extra);
   const groupLink = (gid, name) => {
     const ps = projectsIn(gid);
-    const running = state.running && ps.some((p) => p.id === state.running.projectId);
+    const running = ps.some((p) => runOf(p.id));
     const st = ps.map(statusOf);
     const worst = ['ng', 'warn', 'ok'].find((k) => st.includes(k)) || '';
     const n = (k) => st.filter((x) => x === k).length;
@@ -55,7 +55,19 @@ function renderBanner() {
       h('a', { href: `#/crawl/${c.id}` }, '進み具合を見る')));
     return;
   }
-  const r = state.running;
+  const rs = state.runs, qs = state.queued;
+  if (rs.length + qs.length > 1) {
+    // 複数を同時に実行中・順番待ちあり
+    const pcts = rs.map((r) => { const p = r.progress || {}; return p.phase === 'clicking' && p.total ? p.done / p.total : 0.05; });
+    const avg = pcts.length ? Math.round((pcts.reduce((a, b) => a + b, 0) / pcts.length) * 100) : 5;
+    $banner.replaceChildren(h('div', { class: 'banner' },
+      icon('refresh', 'spin'),
+      h('span', {}, h('b', {}, `${rs.length}件`), 'を同時に監査中', qs.length ? ` ・ 順番待ち ${qs.length}件` : '', ' ・ ',
+        rs.map((r, i) => [i ? '、' : '', h('a', { href: `#/p/${r.projectId}` }, r.projectName)])),
+      h('div', { class: 'bar' }, h('div', { style: `width:${avg}%` }))));
+    return;
+  }
+  const r = rs[0];
   const onThatPage = r && (location.hash.startsWith(`#/p/${r.projectId}`) && !location.hash.includes('/settings') && !location.hash.includes('/whitelist'));
   if (!r || onThatPage) { $banner.replaceChildren(); return; }
   const pr = r.progress || { phase: 'starting', done: 0, total: 0 };
@@ -68,19 +80,18 @@ function renderBanner() {
     h('a', { href: `#/p/${r.projectId}` }, '進み具合を見る')));
 }
 
-let lastRunningId = null;
+let lastRunIds = new Set();
 async function pollStatus() {
   try {
-    const s = await api('GET', '/api/status');
-    const was = lastRunningId;
-    state.running = s.running;
-    state.crawling = s.crawling;
-    lastRunningId = s.running ? s.running.id : null;
-    if (was !== lastRunningId && lastRunningId) await refreshProjects(); // 実行が始まったら各画面を描き直す
-    if (was && !lastRunningId) {
-      // 実行が終わったら一覧（サイドバーの状態）を更新
-      await refreshProjects();
-      const meta = await api('GET', `/api/runs/${was}`).catch(() => null);
+    await fetchStatus();
+    const was = lastRunIds;
+    lastRunIds = new Set(state.runs.map((r) => r.id));
+    const started = [...lastRunIds].some((id) => !was.has(id));
+    const ended = [...was].filter((id) => !lastRunIds.has(id));
+    // 実行が始まった・終わったら一覧（サイドバーの状態・各画面）を描き直す
+    if (started || ended.length) await refreshProjects();
+    for (const id of ended) {
+      const meta = await api('GET', `/api/runs/${id}`).catch(() => null);
       if (meta) toast(`${meta.projectName}: ${meta.status === 'done' ? `完了（NG ${meta.summary.ng} / 要確認 ${meta.summary.warn} / OK ${meta.summary.ok}）` : meta.status === 'error' ? 'エラーで終了しました' : '中止しました'}`, meta.status === 'error' ? 'error' : 'info');
     }
   } catch { /* サーバー停止中など */ }

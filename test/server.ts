@@ -12,7 +12,7 @@ const PORT = 4799;
 const B = `http://127.0.0.1:${PORT}`;
 const TOKEN = 'test-token-0123456789abcdefghijklmnopqrstuvwxyz';
 const child = spawn(process.execPath, ['--import', 'tsx', path.join(root, 'src', 'server.ts')], {
-  cwd: root, env: { ...process.env, PORT: String(PORT), GA_AUDIT_DATA: data, GA_AUDIT_NO_OPEN: '1', GA_AUDIT_TOKEN: TOKEN, GA_AUDIT_CAPTURE_HEADLESS: '1' }, stdio: ['ignore', 'pipe', 'pipe'],
+  cwd: root, env: { ...process.env, PORT: String(PORT), GA_AUDIT_DATA: data, GA_AUDIT_NO_OPEN: '1', GA_AUDIT_TOKEN: TOKEN, GA_AUDIT_CAPTURE_HEADLESS: '1', GA_AUDIT_MAX_PARALLEL: '2' }, stdio: ['ignore', 'pipe', 'pipe'],
 });
 // 以降の fetch は起動トークンの Cookie つき（L4）。トークンなしの確認は rawFetch で行う
 const rawFetch = globalThis.fetch;
@@ -115,6 +115,47 @@ try {
     const results = JSON.parse(await readFile(path.join(data, 'runs', run.id, 'results.json'), 'utf8'));
     assert.equal(results.settings.ga360, true);
     await putG({ ga360: false });
+  });
+  await test('まとめて実行: 上限まで同時に走らせ、残りは順番待ちにして、終わりしだい始める', async () => {
+    const fast = { settleMs: 200, waitAfterClickMs: 300, flushWaitMs: 200, targets: { max: 2 } };
+    const ps = await Promise.all(['index', 'next', 'latest'].map((n) => mk({ url: `${B}/demo-site/${n}.html`, ...fast })));
+    const ids = ps.map((x: any) => x.id);
+    assert.equal((await fetch(`${B}/api/runs/batch`, { method: 'POST', headers: json, body: JSON.stringify({ ids: [] }) })).status, 400);
+    const r = await (await fetch(`${B}/api/runs/batch`, { method: 'POST', headers: json, body: JSON.stringify({ ids }) })).json();
+    assert.equal(r.started.length, 2, JSON.stringify(r));
+    assert.equal(r.queued.length, 1, JSON.stringify(r));
+    const st = await (await fetch(`${B}/api/status`)).json();
+    assert.equal(st.runs.length, 2);
+    assert.equal(st.queued.length, 1);
+    assert.equal(st.maxParallel, 2);
+    // 同じ設定は二重に始めない
+    assert.equal((await fetch(`${B}/api/projects/${ids[0]}/runs`, { method: 'POST', headers: json, body: '{}' })).status, 409);
+    assert.equal((await fetch(`${B}/api/projects/${ids[2]}/runs`, { method: 'POST', headers: json, body: '{}' })).status, 409);
+    // 監査の実行中・待ちのあいだは、対象の確認（ブラウザを使う）はしない
+    assert.equal((await fetch(`${B}/api/projects/${ids[0]}/preview`, { method: 'POST', headers: json, body: '{}' })).status, 409);
+    let last: any[] = [];
+    for (let i = 0; i < 240; i++) {
+      last = await Promise.all(ids.map(async (id: string) => (await (await fetch(`${B}/api/projects/${id}/runs`)).json())[0]));
+      const s = await (await fetch(`${B}/api/status`)).json();
+      if (!s.runs.length && !s.queued.length && last.every((x) => x && x.status !== 'running')) break;
+      await new Promise((res) => setTimeout(res, 500));
+    }
+    assert.deepEqual(last.map((x) => x && x.status), ['done', 'done', 'done'], JSON.stringify(last.map((x) => x && x.error)));
+  });
+  await test('順番待ちは取り消せる', async () => {
+    const fast = { settleMs: 200, waitAfterClickMs: 300, flushWaitMs: 200, targets: { max: 2 } };
+    const ps = await Promise.all(['index', 'next', 'latest'].map((n) => mk({ url: `${B}/demo-site/${n}.html`, ...fast })));
+    const ids = ps.map((x: any) => x.id);
+    const r = await (await fetch(`${B}/api/runs/batch`, { method: 'POST', headers: json, body: JSON.stringify({ ids }) })).json();
+    assert.equal(r.queued.length, 1);
+    const del = await (await fetch(`${B}/api/queue/${ids[2]}`, { method: 'DELETE', headers: json })).json();
+    assert.equal(del.removed, 1);
+    for (let i = 0; i < 240; i++) {
+      const s = await (await fetch(`${B}/api/status`)).json();
+      if (!s.runs.length) break;
+      await new Promise((res) => setTimeout(res, 500));
+    }
+    assert.equal((await (await fetch(`${B}/api/projects/${ids[2]}/runs`)).json()).length, 0, '取り消した設定は実行されない');
   });
   await test('シナリオ: 実行前の確認は、クリックせずに対象一覧を返し、未保存の設定でも試せる', async () => {
     const base = { url: `${B}/demo-site/scenario.html`, settleMs: 200, waitAfterClickMs: 500, flushWaitMs: 300 };

@@ -1,5 +1,5 @@
 // 「実行と結果」タブ: 実行・進み具合・最新の結果・推移・履歴
-import { h, icon, api, toast, confirmDialog, every, state, refreshProjects, summaryChips, runStatusChip, fmtDate, fmtAgo, fmtDur, fmtSec, DEVICE, DEVICE_ICON, devOf, PHASES } from '../lib.js';
+import { h, icon, api, toast, confirmDialog, every, state, refreshProjects, summaryChips, runStatusChip, fmtDate, fmtAgo, fmtDur, fmtSec, DEVICE, DEVICE_ICON, devOf, PHASES, runOf, isQueued, isBusy, fetchStatus } from '../lib.js';
 import { trendChart } from '../chart.js';
 import { runButton, excelMenu, confirmRun } from './common.js';
 
@@ -26,7 +26,11 @@ export async function overviewTab(root, p) {
           h('div', { class: 'row', style: 'margin-top:8px' },
             h('label', { class: 'check' }, headed, 'ブラウザを表示する'),
             h('label', { class: 'row' }, '番号で絞る', only))),
-        runButton(p, { disabled: !!state.running, onStarted: refresh }))));
+        isQueued(p.id)
+          ? h('div', { class: 'row' }, h('span', { class: 'chip rs-queued' }, icon('clock'), '順番待ち'),
+            h('span', { class: 'small muted' }, 'ほかの監査が終わりしだい始めます'),
+            h('button', { class: 'btn ghost sm', onclick: async () => { try { await api('DELETE', `/api/queue/${p.id}`); state.queued = state.queued.filter((q) => q.projectId !== p.id); refresh(); } catch (e) { toast(e.message, 'error'); } } }, '取り消す'))
+          : runButton(p, { disabled: isBusy(p.id), onStarted: refresh }))));
 
   const liveCard = (r) => {
     const pr = r.progress || { phase: 'starting', done: 0, total: 0 };
@@ -117,15 +121,19 @@ export async function overviewTab(root, p) {
   const renderResults = () => resultsBox.replaceChildren(resultsView());
 
   let wasRunning = false;
+  let wasQueued = false;
   async function refresh() {
-    runs = await api('GET', `/api/projects/${p.id}/runs`);
+    // 順番待ちかどうかも一緒に取り直す（待ちから実行に変わったらすぐ進み具合を出す）
+    [runs] = await Promise.all([api('GET', `/api/projects/${p.id}/runs`), fetchStatus().catch(() => {})]);
     const running = runs.find((r) => r.status === 'running');
-    // 別の設定の監査が走っているときは実行ボタンを止める
-    state.running = running ? { ...running, projectId: p.id } : (state.running && state.running.projectId !== p.id ? state.running : null);
+    // 一覧の実行中の状態を、この設定の分だけすぐ直す（全体はサイドバーの定期取得で直る）
+    state.runs = running ? (runOf(p.id) ? state.runs : [...state.runs, { ...running, projectId: p.id }]) : state.runs.filter((r) => r.projectId !== p.id);
+    if (running) state.queued = state.queued.filter((q) => q.projectId !== p.id);
     liveBox.replaceChildren(running ? liveCard(running) : runPanel());
     if (!running) eta.t0 = 0;
     if (!running || !wasRunning) renderResults();
     wasRunning = !!running;
+    wasQueued = isQueued(p.id);
   }
 
   // 実行オプション（画面表示・番号）を実行ボタンに乗せる
@@ -145,5 +153,5 @@ export async function overviewTab(root, p) {
   }, true);
 
   await refresh();
-  every(1500, () => { if (runs.some((r) => r.status === 'running') || wasRunning) refresh(); });
+  every(1500, () => { if (runs.some((r) => r.status === 'running') || wasRunning || wasQueued || isBusy(p.id)) refresh(); });
 }
