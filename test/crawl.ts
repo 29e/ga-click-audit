@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { launchBrowser } from '../src/browser.js';
 import { resolveConfig } from '../src/config.js';
-import { crawlSite, resolveCrawlOptions } from '../src/crawl.js';
+import { crawlSite, normalizeDomain, resolveCrawlOptions } from '../src/crawl.js';
+import { createServer } from 'node:http';
 import { startCrawlSite } from './fixtures/crawl-site.js';
 import { classifySegment, extractPatterns, matchesPattern, normalizeUrl } from '../src/url-patterns.js';
 
@@ -57,6 +58,16 @@ await test('巡回の設定の検証', () => {
   assert.throws(() => resolveCrawlOptions({ include: ['('] }), /正規表現/);
 });
 
+await test('対象ドメインの入力: https:// やパス・*. を取り、com・co.jp だけは受け付けない', () => {
+  assert.equal(normalizeDomain(''), '');
+  assert.equal(normalizeDomain(' https://Example.com/path?q=1 '), 'example.com');
+  assert.equal(normalizeDomain('*.example.co.jp'), 'example.co.jp');
+  assert.equal(normalizeDomain('shop.example.com:8080'), 'shop.example.com');
+  assert.throws(() => normalizeDomain('com'), /形式/);
+  assert.throws(() => normalizeDomain('co.jp'), /広すぎ/);
+  assert.throws(() => normalizeDomain('a b.com'), /形式/);
+});
+
 // ---------------- 実際に巡回する ----------------
 
 const site = await startCrawlSite();
@@ -105,6 +116,40 @@ try {
   });
   await test('巡回: 画像は読み込まない', () => {
     assert.ok(!visited.includes('/x.png'));
+  });
+  await test('巡回: 対象ドメインを入れると、サブドメインのリンク・転送もたどる（他のドメインはたどらない）', async () => {
+    // Host ヘッダーでサイトを分ける（*.localhost はブラウザが自分のPCとして扱う）
+    const seen: string[] = [];
+    const multi = createServer((req, res) => {
+      const host = (req.headers.host ?? '').replace(/:\d+$/, '');
+      const path = new URL(req.url ?? '/', 'http://x').pathname;
+      seen.push(`${host}${path}`);
+      const P = (multi.address() as { port: number }).port;
+      if (path === '/go') { res.writeHead(302, { location: `http://shop.site.localhost:${P}/` }).end(); return; }
+      if (path !== '/' || host === 'other.localhost') { res.writeHead(404).end(); return; }
+      const links = host === 'www.site.localhost'
+        ? ['/go', `http://shop.site.localhost:${P}/item/1`, `http://other.localhost:${P}/`]
+        : ['/item/2'];
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(`<!doctype html><title>${host}</title>${links.map((l) => `<a href="${l}">${l}</a>`).join('')}`);
+    });
+    await new Promise<void>((r) => multi.listen(0, '127.0.0.1', r));
+    const P = (multi.address() as { port: number }).port;
+    try {
+      const mcfg = resolveConfig({ url: `http://www.site.localhost:${P}/`, settleMs: 0 });
+      const only = await crawlSite(browser, mcfg, { maxPages: 20, delayMs: 0, sitemap: false });
+      // 転送はブラウザがたどるので転送先には一度届くが、そこからリンクはたどらない
+      assert.ok(!seen.some((s) => s.startsWith('shop.') && s.includes('/item')), seen.join(' '));
+      assert.match(only.pages.find((p) => p.url.endsWith('/go'))?.error ?? '', /別のサイト/);
+      seen.length = 0;
+      const wide = await crawlSite(browser, mcfg, { maxPages: 20, delayMs: 0, sitemap: false, domain: 'site.localhost' });
+      assert.ok(seen.includes('shop.site.localhost/'), seen.join(' '));
+      assert.ok(!seen.some((s) => s.startsWith('other.')), seen.join(' '));
+      assert.ok(wide.pages.find((p) => p.url.endsWith('/go'))?.redirectedTo?.startsWith(`http://shop.site.localhost:${P}/`));
+      // ホストごとにパターンが分かれる（同じ / でも別のパターン）
+      const roots = wide.patterns.filter((p) => p.pattern === '/').map((p) => new URL(p.origin).hostname).sort();
+      assert.deepEqual(roots, ['shop.site.localhost', 'www.site.localhost']);
+      await assert.rejects(crawlSite(browser, mcfg, { maxPages: 1, domain: 'example.com' }), /入っていません/);
+    } finally { multi.close(); }
   });
   await test('巡回: 上限で止まる（開くページ数）', async () => {
     const r = await crawlSite(browser, cfg, { maxPages: 5, delayMs: 0, sitemap: false });

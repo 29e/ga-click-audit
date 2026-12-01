@@ -1,7 +1,8 @@
 /**
  * サイトを巡回して、監査すべきURLパターン（同じ作りのページのまとまり）と代表のURLを洗い出す。
  *
- * - 開始URLと同じホストのリンクだけをたどる（サイトマップがあればそれも使う）
+ * - 開始URLと同じホストのリンクだけをたどる（サイトマップがあればそれも使う）。
+ *   対象ドメイン（domain）を入れたときは、そのドメインとサブドメインのリンクもたどる
  * - 同じ形のページ（/news/:num 等）は samplesPerPattern 件だけ開き、残りは「見つけた」だけにする
  *   （記事が数万件あっても、テンプレートの種類を早く出しきる）
  * - 本番で巡回しても困らないように:
@@ -37,11 +38,13 @@ export interface CrawlOptions {
   concurrency: number;
   /** 1ページ開くごとに空ける時間(ms)。対象サイトへの負荷を抑える */
   delayMs: number;
+  /** 対象ドメイン（例: example.com）。入れると、そのドメインとサブドメインのリンクもたどる。空なら開始URLと同じホストだけ */
+  domain: string;
 }
 
 export const CRAWL_DEFAULTS: CrawlOptions = {
   maxPages: 100, maxDepth: 5, samplesPerPattern: 3, minVariants: 5,
-  include: [], exclude: [], ignoreQuery: false, sitemap: true, concurrency: 2, delayMs: 300,
+  include: [], exclude: [], ignoreQuery: false, sitemap: true, concurrency: 2, delayMs: 300, domain: '',
 };
 export const CRAWL_LIMITS = { maxPages: 2000, maxDepth: 20, samplesPerPattern: 20, concurrency: 6, delayMs: 10_000, patterns: 20, pattern: 300 } as const;
 
@@ -76,7 +79,28 @@ export function resolveCrawlOptions(raw: Partial<CrawlOptions> = {}): CrawlOptio
   }
   o.ignoreQuery = !!o.ignoreQuery;
   o.sitemap = !!o.sitemap;
+  o.domain = normalizeDomain(o.domain);
   return o;
+}
+
+/** 対象ドメインの入力を example.com の形にする（https:// やパス・先頭の *. は取る）。空なら '' */
+export function normalizeDomain(raw: unknown): string {
+  let s = String(raw ?? '').trim().toLowerCase();
+  if (!s) return '';
+  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').replace(/[/?#].*$/, '').replace(/:\d+$/, '').replace(/^(\*\.|\.)+/, '').replace(/\.$/, '');
+  let host = '';
+  try { host = new URL(`http://${s}/`).hostname; } catch { /* 下で止める */ }
+  if (!host || !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)) throw new Error(`対象ドメインの形式が正しくありません: ${String(raw).slice(0, 60)}`);
+  // com・co.jp のような、誰でも登録できる部分だけは受け付けない（関係のない他社のサイトまでたどってしまう）
+  if (registrableDomain(`a.b.${host}`).length > host.length) throw new Error(`対象ドメインが広すぎます: ${host}（example.com のように、サイトのドメインを入れてください）`);
+  return host;
+}
+
+/** 巡回でたどるホストか: 対象ドメインがあればそのドメインとサブドメイン、無ければ開始URLと同じホスト */
+export function inCrawlScope(u: URL, start: URL, domain: string): boolean {
+  if (!domain) return u.host === start.host;
+  const h = u.hostname.toLowerCase();
+  return h === domain || h.endsWith(`.${domain}`);
 }
 
 export interface CrawledPage {
@@ -179,6 +203,8 @@ export async function crawlSite(browser: Browser, cfg: AuditConfig, rawOpts: Par
   if (!start) throw new Error(`URL の形式が正しくありません: ${cfg.url}`);
   const startU = new URL(start);
   const site = registrableDomain(startU.hostname);
+  if (opts.domain && !inCrawlScope(startU, startU, opts.domain)) throw new Error(`開始URL（${startU.hostname}）が対象ドメイン ${opts.domain} に入っていません`);
+  const inScope = (u: URL) => inCrawlScope(u, startU, opts.domain);
   const warnings: string[] = [];
   const stats: CrawlResult['stats'] = { discovered: 0, visited: 0, errors: 0, fromSitemap: 0, skippedUnsafe: 0, offsite: 0, blockedRequests: 0, truncated: false };
 
@@ -209,7 +235,7 @@ export async function crawlSite(browser: Browser, cfg: AuditConfig, rawOpts: Par
     let u: URL;
     try { u = new URL(raw); } catch { return null; }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-    if (u.host !== startU.host) { if (offsiteSeen.size < MAX_DISCOVERED) offsiteSeen.add(u.origin + u.pathname); stats.offsite = offsiteSeen.size; return null; }
+    if (!inScope(u)) { if (offsiteSeen.size < MAX_DISCOVERED) offsiteSeen.add(u.origin + u.pathname); stats.offsite = offsiteSeen.size; return null; }
     if (NON_PAGE.test(u.pathname)) return null;
     const url = normalizeUrl(u.href, opts)!;
     const known = entries.get(url);
@@ -291,7 +317,7 @@ export async function crawlSite(browser: Browser, cfg: AuditConfig, rawOpts: Par
         const finalUrl = normalizeUrl(page.url(), opts);
         if (finalUrl && finalUrl !== e.url) {
           const fu = new URL(finalUrl);
-          if (fu.host !== startU.host) { e.error = `別のサイトへ転送されました: ${fu.origin}`; return; }
+          if (!inScope(fu)) { e.error = `別のサイトへ転送されました: ${fu.origin}`; return; }
           e.redirectedTo = finalUrl;
           e.visited = true;
           // 転送先を、開いたページとして記録する（同じ転送先を二度開かない）

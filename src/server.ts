@@ -284,14 +284,15 @@ async function projectsFromCrawl(meta: CrawlMeta, r: CrawlResult, picked: string
   // 巡回のときに選んだプロジェクトへ入れる（消されていたら、引き継いだ設定と同じプロジェクト・それも無ければ未分類）
   const groupId = (meta.groupId && (await getGroup(meta.groupId)) ? meta.groupId : undefined)
     ?? (base?.groupId && (await getGroup(base.groupId)) ? base.groupId : undefined);
-  const host = (() => { try { return new URL(r.startUrl).host; } catch { return ''; } })();
   // 巡回に使ったログイン状態（巡回画面で保存したもの・引き継いだ設定のもの）。古い巡回には無いので引き継ぐ設定のものを使う
   const session = (await getCrawlSession(meta.id)) ?? base?.session;
   const created: { id: string; name: string; url: string }[] = [];
   const notes: string[] = [];
   for (const key of picked) {
-    const pat = r.patterns.find((p) => p.pattern === key);
+    // 対象ドメインでサブドメインもたどると、別のホストに同じパターンがありうるので、オリジン＋パターンで選ぶ（古い画面からはパターンだけ）
+    const pat = r.patterns.find((p) => p.origin + p.pattern === key) ?? r.patterns.find((p) => p.pattern === key);
     if (!pat) throw new HttpError(400, `パターンが見つかりません: ${key}`);
+    const host = (() => { try { return new URL(pat.origin).host; } catch { return ''; } })();
     const now = new Date().toISOString();
     const config: ProjectConfig = base ? structuredClone(base.config) : {};
     config.url = pat.representative;
@@ -320,6 +321,9 @@ async function projectsFromCrawl(meta: CrawlMeta, r: CrawlResult, picked: string
   }
   return { created, notes, groupId: groupId ?? null };
 }
+
+/** 巡回の結果に、ホストが2つ以上あるか（対象ドメインでサブドメインもたどったとき） */
+const manyHosts = (r: CrawlResult) => new Set(r.patterns.map((p) => p.origin)).size > 1;
 
 const CSV_FORMULA = /^[=+\-@\t\r]/;
 function toCsv(rows: (string | number | boolean | undefined | null)[][]): string {
@@ -717,7 +721,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     if (!meta || !r) throw new HttpError(404, '完了した巡回ではありません');
     const csv = mm[2] === 'patterns'
       ? toCsv([['パターン', '見つけたページ数', '開いたページ数', '代表のURL', 'ページの題名', 'クリック対象の数', '作りのばらつき', '例'],
-        ...r.patterns.map((x) => [x.pattern, x.pages, x.visited, x.representative, x.title, x.targets, x.mixed ? 'あり' : '', x.samples.join(' ')])])
+        ...r.patterns.map((x) => [manyHosts(r) ? `${new URL(x.origin).host}${x.pattern}` : x.pattern, x.pages, x.visited, x.representative, x.title, x.targets, x.mixed ? 'あり' : '', x.samples.join(' ')])])
       : toCsv([['URL', 'パターン', '深さ', '見つけた場所', '開いた', 'HTTP', '題名', 'クリック対象の数', 'エラー', '転送先'],
         ...r.pages.map((x) => [x.url, x.pattern, x.depth, { start: '開始', link: 'リンク', sitemap: 'サイトマップ' }[x.from], x.visited ? '済' : '', x.status, x.title, x.targets, x.error, x.redirectedTo])]);
     const name = `crawl-${new URL(r.startUrl).host}-${meta.startedAt.slice(0, 10)}-${mm[2]}.csv`;

@@ -16,6 +16,7 @@ const USAGE = `使い方: npm run crawl -- <開始URL> [オプション]
   --min-variants <n>  同じ階層にこの数以上の兄弟があれば * にまとめる（既定 5）
   --include <正規表現> 対象にするパス（複数回指定可）
   --exclude <正規表現> 対象から外すパス（複数回指定可）
+  --domain <ドメイン>  そのドメインとサブドメインのリンクもたどる（例: example.com。既定は開始URLと同じホストだけ）
   --ignore-query      クエリ（?以降）を無視する
   --no-sitemap        サイトマップを読まない
   --concurrency <n>   同時に開くページ数（既定 2）
@@ -41,6 +42,7 @@ async function main(argv: string[]) {
     else if (a === '--min-variants') opts.minVariants = Number(val(a));
     else if (a === '--include') opts.include!.push(val(a));
     else if (a === '--exclude') opts.exclude!.push(val(a));
+    else if (a === '--domain') opts.domain = val(a);
     else if (a === '--ignore-query') opts.ignoreQuery = true;
     else if (a === '--no-sitemap') opts.sitemap = false;
     else if (a === '--concurrency') opts.concurrency = Number(val(a));

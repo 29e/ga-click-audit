@@ -24,6 +24,7 @@ export async function crawlListPage(root, { projectId: fromProjectId, groupId: f
     minVariants: num(5, 2, 100),
     include: h('textarea', { placeholder: '^/news/\n^/products/' }),
     exclude: h('textarea', { placeholder: '^/search\n^/api/' }),
+    domain: h('input', { type: 'text', placeholder: '例: example.com', autocapitalize: 'off', spellcheck: 'false' }),
     sitemap: h('input', { type: 'checkbox', checked: true }),
     ignoreQuery: h('input', { type: 'checkbox' }),
     concurrency: num(2, 1, 6),
@@ -138,6 +139,7 @@ export async function crawlListPage(root, { projectId: fromProjectId, groupId: f
     const err = (input, msg) => { setFieldError(input, msg); if (msg) ok = false; };
     const u = f.url.value.trim();
     err(f.url, !u ? '開始URLを入れてください' : !/^https?:\/\/[^/\s]+/.test(u) ? 'http:// か https:// で始まるURLを入れてください' : '');
+    err(f.domain, domainError(f.domain.value, u));
     for (const t of [f.include, f.exclude]) {
       const bad = lines(t.value).find((s) => !validRe(s));
       err(t, bad ? `正規表現として読めません: ${bad}` : '');
@@ -166,6 +168,7 @@ export async function crawlListPage(root, { projectId: fromProjectId, groupId: f
           maxPages: Number(f.maxPages.value), maxDepth: Number(f.maxDepth.value), samplesPerPattern: Number(f.samples.value),
           minVariants: Number(f.minVariants.value), include: lines(f.include.value), exclude: lines(f.exclude.value),
           sitemap: f.sitemap.checked, ignoreQuery: f.ignoreQuery.checked, concurrency: Number(f.concurrency.value), delayMs: Number(f.delay.value),
+          domain: f.domain.value.trim(),
         },
       });
       started = true;
@@ -200,7 +203,7 @@ export async function crawlListPage(root, { projectId: fromProjectId, groupId: f
       h('div', { class: 'card-body' },
         field('設定を引き継ぐ', f.project, 'Basic認証・ログイン状態・端末を、既存の監査の設定から使います', { badge: '任意' }),
         inherit,
-        field('開始URL', f.url, 'このURLと同じホストのページだけをたどります'),
+        field('開始URL', f.url, 'このURLと同じホストのページをたどります（「巡回の範囲」の対象ドメインで、サブドメインにも広げられます）'),
         h('div', { class: 'field' }, h('span', { class: 'field-label' }, '端末'), f.device,
           h('small', { class: 'field-hint' }, 'この端末の UA・画面サイズで開きます。スマホだけのページ・メニューを集めるときは iPhone / Android に。結果から作る監査の設定もこの端末になります')),
         field('作った設定を入れるプロジェクト', f.group, '結果から監査の設定を作るとき、このプロジェクトに入れます'))),
@@ -221,6 +224,7 @@ export async function crawlListPage(root, { projectId: fromProjectId, groupId: f
           field('リンクの深さの上限', f.maxDepth, '開始URLから何回リンクをたどるか'),
           field('1パターンあたり開くページ数', f.samples, '/news/123 のような同じ形のページを、何件まで開いて確かめるか'),
           field('まとめる兄弟の数', f.minVariants, '同じ階層に、同じ形で作りも似たページがこの数以上あれば * にまとめます（例: /blog/hello, /blog/world … → /blog/*）')),
+        field('対象ドメイン', f.domain, '入れると、このドメインとサブドメイン（www.〜・shop.〜 など）のリンクもたどります。空なら開始URLと同じホストだけ', { badge: '任意' }),
         h('div', { class: 'grid-2' },
           field('対象にするパス', f.include, '1行に1つ、正規表現。空なら全部。例: ^/news/', { badge: '任意' }),
           field('対象から外すパス', f.exclude, '1行に1つ、正規表現。例: ^/search', { badge: '任意' })),
@@ -305,9 +309,13 @@ export async function crawlPage(root, id) {
   function done() {
     const r = c.result;
     const pats = r.patterns;
+    // サブドメインもたどると、別のホストに同じパターンがありうるので、オリジン＋パターンで選ぶ。ホストが2つ以上なら表示にも出す
+    const keyOf = (p) => p.origin + p.pattern;
+    const manyHosts = new Set(pats.map((p) => p.origin)).size > 1;
+    const labelOf = (p) => (manyHosts ? hostOf(p.origin) : '') + p.pattern;
     const uncovered = pats.filter((p) => !p.projects.length);
     // 既定で選ぶのは、まだ監査の設定が無いパターン
-    const picked = new Set(uncovered.map((p) => p.pattern));
+    const picked = new Set(uncovered.map(keyOf));
     let onlyUncovered = false;
     const csv = h('div', { class: 'menu' });
     const closeMenu = (e) => { if (!csv.contains(e.target)) csv.classList.remove('open'); };
@@ -329,15 +337,15 @@ export async function crawlPage(root, id) {
       countLabel.textContent = `選んだ ${picked.size} 件の監査設定を作る`;
       createBtn.disabled = picked.size === 0;
       const shown = pats.filter((p) => !onlyUncovered || !p.projects.length);
-      all.checked = shown.length > 0 && shown.every((p) => picked.has(p.pattern));
+      all.checked = shown.length > 0 && shown.every((p) => picked.has(keyOf(p)));
     };
     const rows = () => tbody.replaceChildren(...pats.filter((p) => !onlyUncovered || !p.projects.length).map((p) => {
-      const cb = h('input', { type: 'checkbox', checked: picked.has(p.pattern), 'aria-label': p.pattern });
-      cb.addEventListener('change', () => { if (cb.checked) picked.add(p.pattern); else picked.delete(p.pattern); cb.closest('tr')?.classList.toggle('picked', cb.checked); sync(); });
-      return pickableRow(h('tr', { class: picked.has(p.pattern) ? 'picked' : '' },
+      const cb = h('input', { type: 'checkbox', checked: picked.has(keyOf(p)), 'aria-label': labelOf(p) });
+      cb.addEventListener('change', () => { if (cb.checked) picked.add(keyOf(p)); else picked.delete(keyOf(p)); cb.closest('tr')?.classList.toggle('picked', cb.checked); sync(); });
+      return pickableRow(h('tr', { class: picked.has(keyOf(p)) ? 'picked' : '' },
         checkCell(cb),
         h('td', {},
-          h('code', { class: 'nowrap' }, p.pattern),
+          h('code', { class: 'nowrap' }, labelOf(p)),
           p.mixed ? h('div', {}, h('span', { class: 'chip st-warn', title: '開いたページどうしの作りが違います。別のテンプレートが混ざっているかもしれません' }, icon('alert'), '作りがばらつく')) : null,
           p.samples.length > 1 ? h('details', { class: 'small' }, h('summary', { class: 'muted', style: 'cursor:pointer' }, '例'),
             h('ul', { style: 'margin:4px 0;padding-left:18px' }, p.samples.map((u) => h('li', {}, h('a', { href: u, target: '_blank', rel: 'noopener' }, u))))) : null),
@@ -351,7 +359,7 @@ export async function crawlPage(root, id) {
           : h('span', { class: 'chip st-warn' }, '設定なし'))), cb);
     }));
     all.addEventListener('change', () => {
-      for (const p of pats.filter((x) => !onlyUncovered || !x.projects.length)) { if (all.checked) picked.add(p.pattern); else picked.delete(p.pattern); }
+      for (const p of pats.filter((x) => !onlyUncovered || !x.projects.length)) { if (all.checked) picked.add(keyOf(p)); else picked.delete(keyOf(p)); }
       rows(); sync();
     });
     const filter = h('input', { type: 'checkbox' });
@@ -415,4 +423,16 @@ export async function crawlPage(root, id) {
     } catch { /* 一時的な失敗は無視 */ }
   });
   draw();
+}
+
+const hostOf = (u) => { try { return new URL(u).host; } catch { return ''; } };
+
+/** 対象ドメインの入力を確かめる（サーバーの normalizeDomain と同じ考え方。広すぎる指定はサーバーが止める） */
+function domainError(raw, startUrl) {
+  const d = raw.trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, '').replace(/[/?#].*$/, '').replace(/:\d+$/, '').replace(/^(\*\.|\.)+/, '').replace(/\.$/, '');
+  if (!d) return '';
+  if (!/^[^.\s]+(\.[^.\s]+)+$/.test(d)) return 'example.com のようなドメインを入れてください';
+  let host = '';
+  try { host = new URL(startUrl).hostname.toLowerCase(); } catch { return ''; }
+  return host === d || host.endsWith(`.${d}`) ? '' : `開始URL（${host}）がこのドメインに入っていません`;
 }
