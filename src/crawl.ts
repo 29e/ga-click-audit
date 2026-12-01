@@ -40,13 +40,18 @@ export interface CrawlOptions {
   delayMs: number;
   /** 対象ドメイン（例: example.com）。入れると、そのドメインとサブドメインのリンクもたどる。空なら開始URLと同じホストだけ */
   domain: string;
+  /**
+   * 開くページ数の上限で止まったあと、まだ1ページも開いていないパターンの代表を確かめるために、追加で開くページ数の上限。
+   * サイトマップにあるだけのURL（もう無いページ）が代表のURLにならないようにする。0 で確かめない
+   */
+  verifyPages: number;
 }
 
 export const CRAWL_DEFAULTS: CrawlOptions = {
   maxPages: 100, maxDepth: 5, samplesPerPattern: 3, minVariants: 5,
-  include: [], exclude: [], ignoreQuery: false, sitemap: true, concurrency: 2, delayMs: 300, domain: '',
+  include: [], exclude: [], ignoreQuery: false, sitemap: true, concurrency: 2, delayMs: 300, domain: '', verifyPages: 50,
 };
-export const CRAWL_LIMITS = { maxPages: 2000, maxDepth: 20, samplesPerPattern: 20, concurrency: 6, delayMs: 10_000, patterns: 20, pattern: 300 } as const;
+export const CRAWL_LIMITS = { verifyPages: 500, maxPages: 2000, maxDepth: 20, samplesPerPattern: 20, concurrency: 6, delayMs: 10_000, patterns: 20, pattern: 300 } as const;
 
 /** 見つけたURLの上限（サイトマップが巨大でもメモリを食いつぶさない） */
 const MAX_DISCOVERED = 20_000;
@@ -68,6 +73,7 @@ export function resolveCrawlOptions(raw: Partial<CrawlOptions> = {}): CrawlOptio
   o.minVariants = int(o.minVariants, 2, 100, 'まとめる兄弟の数');
   o.concurrency = int(o.concurrency, 1, L.concurrency, '同時に開くページ数');
   o.delayMs = int(o.delayMs, 0, L.delayMs, 'ページごとの間隔');
+  o.verifyPages = int(o.verifyPages, 0, L.verifyPages, '代表を確かめるページ数');
   for (const key of ['include', 'exclude'] as const) {
     const list = (Array.isArray(o[key]) ? o[key] : []).map((s) => String(s).trim()).filter(Boolean);
     if (list.length > L.patterns) throw new Error(`パスの条件は ${L.patterns} 件までです`);
@@ -299,7 +305,9 @@ export async function crawlSite(browser: Browser, cfg: AuditConfig, rawOpts: Par
     discover(start, 0, 'start');
     if (opts.sitemap) await readSitemaps(ctx, startU, (u) => { if (discover(u, 1, 'sitemap')?.from === 'sitemap') stats.fromSitemap++; }, log, hooks.signal);
 
-    const progress = () => hooks.onProgress?.({ visited: stats.visited, discovered: entries.size, total: opts.maxPages });
+    // 代表を確かめる段階に入ったら、その分も全体に足す
+    let total = opts.maxPages;
+    const progress = () => hooks.onProgress?.({ visited: stats.visited, discovered: entries.size, total: Math.max(total, stats.visited) });
     progress();
     let firstChecked = false;
     let inFlight = 0;
@@ -395,10 +403,71 @@ export async function crawlSite(browser: Browser, cfg: AuditConfig, rawOpts: Par
     if (hooks.signal?.aborted) throw new CrawlCancelled();
 
     const stoppedBy: CrawlResult['stoppedBy'] = [...entries.values()].some((e) => e.queued) ? 'maxPages' : 'done';
+
+    // ---- 代表を確かめる ----
+    // 上限で止まると、開いていないURLだけのパターン（サイトマップにあるだけで、もう無いページなど）が残り、その代表は確かめていない。
+    // そうしたパターンごとに、まだ開いていないURLを浅い順に1件ずつ開く（開けなかったら次のURL。1パターン3件まで）。
+    // 開けなかったURLはパターンから外れるので、無いページが代表のURLにならない
+    if (opts.verifyPages > 0) {
+      const tries = new Map<string, number>();
+      let extra = 0;
+      let checked = 0;
+      while (extra < opts.verifyPages) {
+        if (hooks.signal?.aborted) throw new CrawlCancelled();
+        const { patterns, keyOf } = currentPatterns(entries, opts);
+        const unverified = new Set(patterns.filter((p) => p.visited === 0).map((p) => p.origin + p.pattern));
+        const picks: Entry[] = [];
+        const picked = new Set<string>();
+        for (const e of [...entries.values()].sort((a, b) => a.depth - b.depth || a.url.localeCompare(b.url))) {
+          if (e.visited || e.redirectedTo || e.error) continue;
+          const k = keyOf(e.url);
+          if (!k || !unverified.has(k) || picked.has(k) || (tries.get(k) ?? 0) >= 3) continue;
+          picked.add(k);
+          tries.set(k, (tries.get(k) ?? 0) + 1);
+          picks.push(e);
+          if (extra + picks.length >= opts.verifyPages) break;
+        }
+        if (!picks.length) break;
+        if (extra === 0) {
+          total = stats.visited + Math.min(opts.verifyPages, picks.length);
+          log(`まだ開いていないパターン ${unverified.size} 件の代表を確かめます（最大 ${opts.verifyPages} ページ）`);
+        } else total = Math.max(total, stats.visited + picks.length);
+        extra += picks.length;
+        let i = 0;
+        await Promise.all(Array.from({ length: Math.min(opts.concurrency, picks.length) }, async () => {
+          const page = await ctx.newPage();
+          try {
+            while (i < picks.length) {
+              if (hooks.signal?.aborted) return;
+              const e = picks[i++];
+              e.queued = false;
+              stats.visited++;
+              const nth = ++checked;
+              await visit(page, e);
+              log(`代表の確認 ${nth} ${e.error ? `✗ ${e.error}: ` : ''}${e.url}`);
+              progress();
+              if (opts.delayMs) await new Promise((r) => setTimeout(r, opts.delayMs));
+            }
+          } finally { await page.close().catch(() => {}); }
+        }));
+      }
+    }
+    if (hooks.signal?.aborted) throw new CrawlCancelled();
     return build(start, opts, entries, stats, stoppedBy, warnings);
   } finally {
     await ctx.close().catch(() => {});
   }
+}
+
+/** 今わかっているページからパターンを作る。パターンに入れるのは、開けたページと、まだ開いていないページ（転送・エラー・ページ以外は除く） */
+function currentPatterns(entries: Map<string, Entry>, opts: CrawlOptions) {
+  const usable = [...entries.values()].filter((e) => !e.redirectedTo && !e.error && (!e.visited || e.html));
+  const pp: PatternPage[] = usable.map((e) => ({ url: e.url, depth: e.depth, visited: e.visited, title: e.title, targets: e.targets, fingerprint: e.fingerprint }));
+  const patternOf = new Map<string, string>();
+  const patterns = extractPatterns(pp, { minVariants: opts.minVariants, assign: patternOf });
+  /** URL が属するパターンの「オリジン＋パターン」（ホストが違えば同じパターンでも別） */
+  const keyOf = (url: string) => { const pat = patternOf.get(url); if (!pat) return undefined; try { return new URL(url).origin + pat; } catch { return undefined; } };
+  return { patterns, patternOf, keyOf };
 }
 
 function build(start: string, opts: CrawlOptions, entries: Map<string, Entry>, stats: CrawlResult['stats'], stoppedBy: CrawlResult['stoppedBy'], warnings: string[]): CrawlResult {
@@ -406,17 +475,15 @@ function build(start: string, opts: CrawlOptions, entries: Map<string, Entry>, s
   stats.discovered = all.length;
   stats.visited = all.filter((e) => e.visited).length;
   stats.errors = all.filter((e) => e.error).length;
-  // パターンに入れるのは、開けたページと、まだ開いていないページ（転送・エラー・ページ以外は除く）
-  const usable = all.filter((e) => !e.redirectedTo && !e.error && (!e.visited || e.html));
-  const pp: PatternPage[] = usable.map((e) => ({ url: e.url, depth: e.depth, visited: e.visited, title: e.title, targets: e.targets, fingerprint: e.fingerprint }));
-  const patternOf = new Map<string, string>();
-  const patterns = extractPatterns(pp, { minVariants: opts.minVariants, assign: patternOf });
+  const { patterns, patternOf } = currentPatterns(entries, opts);
   const pages: CrawledPage[] = all
     .sort((a, b) => a.depth - b.depth || Number(b.visited) - Number(a.visited) || a.url.localeCompare(b.url))
     .map((e) => ({
       url: e.url, depth: e.depth, from: e.from, visited: e.visited, status: e.status, title: e.title, targets: e.targets,
       error: e.error, redirectedTo: e.redirectedTo, pattern: patternOf.get(e.url),
     }));
+  const unverified = patterns.filter((p) => p.visited === 0).length;
+  if (unverified) warnings.push(`まだ1ページも開いていないパターンが ${unverified} 件あります（「未確認」）。代表のURLが今もあるかは確かめていないので、開いて確かめてから設定を作ってください（開くページ数・代表を確かめるページ数を増やすと減ります）`);
   if (stats.truncated) warnings.push(`見つけたURLが ${MAX_DISCOVERED} 件を超えたので、それ以降は数えていません`);
   return { startUrl: start, options: opts, patterns, pages, stats, stoppedBy, warnings: [...new Set(warnings)] };
 }

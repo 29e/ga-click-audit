@@ -29,6 +29,7 @@ export async function crawlListPage(root, { projectId: fromProjectId, groupId: f
     ignoreQuery: h('input', { type: 'checkbox' }),
     concurrency: num(2, 1, 6),
     delay: num(300, 0, 10000, 100),
+    verify: num(50, 0, 500),
     loginCheck: h('input', { type: 'text', placeholder: '例: .user-name' }),
     loginUrlPattern: h('input', { type: 'text', placeholder: '例: /login' }),
     loginUrl: h('input', { type: 'url', placeholder: '省略時は開始URL' }),
@@ -167,7 +168,7 @@ export async function crawlListPage(root, { projectId: fromProjectId, groupId: f
         options: {
           maxPages: Number(f.maxPages.value), maxDepth: Number(f.maxDepth.value), samplesPerPattern: Number(f.samples.value),
           minVariants: Number(f.minVariants.value), include: lines(f.include.value), exclude: lines(f.exclude.value),
-          sitemap: f.sitemap.checked, ignoreQuery: f.ignoreQuery.checked, concurrency: Number(f.concurrency.value), delayMs: Number(f.delay.value),
+          sitemap: f.sitemap.checked, ignoreQuery: f.ignoreQuery.checked, concurrency: Number(f.concurrency.value), delayMs: Number(f.delay.value), verifyPages: Number(f.verify.value),
           domain: f.domain.value.trim(),
         },
       });
@@ -234,7 +235,8 @@ export async function crawlListPage(root, { projectId: fromProjectId, groupId: f
         h('details', { style: 'margin-top:12px' }, h('summary', { class: 'small muted', style: 'cursor:pointer' }, '詳細'),
           h('div', { class: 'grid-2', style: 'margin-top:8px' },
             field('同時に開くページ数', f.concurrency, '増やすと速くなるが、対象サイトへの負荷も増える'),
-            field('ページごとの間隔 (ms)', f.delay, '対象サイトへの負荷を抑える'))),
+            field('ページごとの間隔 (ms)', f.delay, '対象サイトへの負荷を抑える'),
+            field('代表を確かめるページ数', f.verify, '開くページ数の上限で止まったあと、まだ1ページも開いていないパターン（サイトマップにあるだけのURLなど）の代表を、追加でこの数まで開いて確かめます。もう無いページは代表になりません。0で確かめない'))),
         h('div', { class: 'info', style: 'margin-top:12px' }, icon('shield'), h('div', {},
           '巡回中は GA4 への送信・GTM・広告を読み込まず（ページビューや広告表示を発生させない）、GET 以外の通信も止めます。',
           'ログアウト・退会・削除・購入らしいURLは開きません。クリックはしません。')),
@@ -315,7 +317,8 @@ export async function crawlPage(root, id) {
     const labelOf = (p) => (manyHosts ? hostOf(p.origin) : '') + p.pattern;
     const uncovered = pats.filter((p) => !p.projects.length);
     // 既定で選ぶのは、まだ監査の設定が無いパターン
-    const picked = new Set(uncovered.map(keyOf));
+    // まだ1ページも開いていないパターン（代表のURLを確かめていない）は、最初は選ばない
+    const picked = new Set(uncovered.filter((p) => p.visited > 0).map(keyOf));
     let onlyUncovered = false;
     const csv = h('div', { class: 'menu' });
     const closeMenu = (e) => { if (!csv.contains(e.target)) csv.classList.remove('open'); };
@@ -351,6 +354,7 @@ export async function crawlPage(root, id) {
             h('ul', { style: 'margin:4px 0;padding-left:18px' }, p.samples.map((u) => h('li', {}, h('a', { href: u, target: '_blank', rel: 'noopener' }, u))))) : null),
         h('td', { class: 'num nowrap' }, p.pages, h('div', { class: 'small muted' }, `開いた ${p.visited}`)),
         h('td', { class: 'url-col' },
+          p.visited === 0 ? h('div', {}, h('span', { class: 'chip st-warn', title: '巡回でこのパターンのページを1つも開いていません。代表のURLが今もあるか（404 でないか）は確かめていません' }, icon('alert'), '未確認（開いていない）')) : null,
           h('a', { href: p.representative, target: '_blank', rel: 'noopener' }, p.representative),
           p.title ? h('div', { class: 'small muted' }, p.title) : null),
         h('td', { class: 'num' }, p.targets ?? h('span', { class: 'muted', title: 'このパターンのページは開いていません' }, '—')),

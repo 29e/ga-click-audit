@@ -308,6 +308,7 @@ async function projectsFromCrawl(meta: CrawlMeta, r: CrawlResult, picked: string
     if (meta.device) config.device = meta.device;
     const dupOf = existing.get(sameKey(config.url, config.device));
     if (dupOf !== undefined) { skipped.push({ pattern: `${host}${pat.pattern}`, url: pat.representative, existing: dupOf }); continue; }
+    if (pat.visited === 0) notes.push(`${host}${pat.pattern}: 代表のURLは巡回で開いていない（未確認）ので、ページがあるか確かめてください: ${pat.representative}`);
     // 巡回画面で入れたログインの設定（空にしたときは null）で上書きする
     if (meta.login !== undefined) { if (meta.login) config.login = meta.login; else delete config.login; }
     const basic = config.auth?.basic;

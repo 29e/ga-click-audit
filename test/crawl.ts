@@ -152,9 +152,23 @@ try {
     } finally { multi.close(); }
   });
   await test('巡回: 上限で止まる（開くページ数）', async () => {
-    const r = await crawlSite(browser, cfg, { maxPages: 5, delayMs: 0, sitemap: false });
+    const r = await crawlSite(browser, cfg, { maxPages: 5, delayMs: 0, sitemap: false, verifyPages: 0 });
     assert.equal(r.stats.visited, 5);
     assert.equal(r.stoppedBy, 'maxPages');
+    // 確かめないと、開いていないURLだけのパターン（未確認）が残り、知らせる
+    assert.ok(r.patterns.some((p) => p.visited === 0));
+    assert.ok(r.warnings.some((w) => w.includes('未確認')), r.warnings.join('\n'));
+  });
+  await test('巡回: 上限で止まったら、開いていないパターンの代表を確かめる（サイトマップにだけ残る無いページは代表にならない）', async () => {
+    const r = await crawlSite(browser, cfg, { maxPages: 5, delayMs: 0, concurrency: 3 });
+    assert.equal(r.stoppedBy, 'maxPages');
+    assert.ok(r.stats.visited > 5);
+    assert.ok(r.stats.visited <= 5 + 50, `visited=${r.stats.visited}`);
+    const left = r.patterns.filter((p) => p.visited === 0).map((p) => p.pattern);
+    assert.deepEqual(left, []);
+    assert.ok(!r.patterns.some((p) => p.representative.includes('/campaign/')), r.patterns.map((p) => p.representative).join(' '));
+    assert.equal(r.pages.find((p) => p.url.endsWith('/campaign/old-sale'))?.error, 'HTTP 404');
+    assert.ok(!r.warnings.some((w) => w.includes('未確認')), r.warnings.join('\n'));
   });
   await test('巡回: 対象にするパス・外すパス', async () => {
     const r = await crawlSite(browser, cfg, { maxPages: 30, delayMs: 0, sitemap: false, include: ['^/$', '^/products'], exclude: ['shirts'] });

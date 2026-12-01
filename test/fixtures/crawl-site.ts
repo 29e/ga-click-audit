@@ -45,7 +45,9 @@ function page(path: string, search: URLSearchParams): [number, string] | null {
 }
 
 const SITEMAP = `<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${[
-  ...Array.from({ length: 21 }, (_, i) => `/news/${100 + i}`), ...SLUGS.slice(4).map((s) => `/blog/${s}`)].map((p) => `<url><loc>http://127.0.0.1:PORT${p}</loc></url>`).join('')}</urlset>`;
+  ...Array.from({ length: 21 }, (_, i) => `/news/${100 + i}`), ...SLUGS.slice(4).map((s) => `/blog/${s}`),
+  // サイトマップにだけ残っている、もう無いページ（終わったキャンペーン）
+  '/campaign/old-sale'].map((p) => `<url><loc>http://127.0.0.1:PORT${p}</loc></url>`).join('')}</urlset>`;
 
 export async function startCrawlSite(port = 0) {
   const hits: string[] = [];   // GA4送信・POST が届いたら記録（巡回では届かないはず）
