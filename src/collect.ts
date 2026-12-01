@@ -11,11 +11,16 @@ export interface ParsedEvent {
   hitSeq?: string;
 }
 
+/** page_view の判定に使う、送信の共通部分にあるページの情報（GA4 ではイベントのパラメータとして記録される） */
+const PAGE_FIELDS: [string, string][] = [['dl', 'page_location'], ['dt', 'page_title'], ['dr', 'page_referrer']];
+
 /**
  * gtag は 1 回の POST に複数イベントを詰めることがある（本文が1行1イベント）。
  * URLのクエリが共通部分、本文の各行がイベント固有部分なので、行ごとに重ねて読む。
+ * opts.pageFields: page_view に、送信の共通部分のページの情報（dl / dt / dr）を
+ * page_location / page_title / page_referrer として足す（ページを開いたときの判定用。クリックの判定では足さない）
  */
-export function parseCollect(url: string, body: string | null | undefined): ParsedEvent[] {
+export function parseCollect(url: string, body: string | null | undefined, opts: { pageFields?: boolean } = {}): ParsedEvent[] {
   // ページ内フックから来た値は信用できない。文字列以外は空として扱い、例外は投げない
   if (typeof url !== 'string') return [];
   if (typeof body !== 'string') body = '';
@@ -40,6 +45,9 @@ export function parseCollect(url: string, body: string | null | undefined): Pars
       else if (k.startsWith('epn.')) params[k.slice(4)] = Number(v);
       else if (k.startsWith('up.')) userProps[k.slice(3)] = v;
       else if (k.startsWith('upn.')) userProps[k.slice(4)] = Number(v);
+    }
+    if (opts.pageFields && name === 'page_view') {
+      for (const [k, p] of PAGE_FIELDS) { const v = merged.get(k); if (v !== null && v !== '' && !(p in params)) params[p] = v; }
     }
     out.push({ name, params, userProps, pageUrl: merged.get('dl') ?? undefined, measurementId: merged.get('tid') ?? undefined, hitSeq: merged.get('_s') ?? undefined });
   }

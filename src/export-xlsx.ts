@@ -6,7 +6,7 @@
 import ExcelJS from 'exceljs';
 import type { AuditConfig, Whitelist } from './config.js';
 import { claudeGuideRows } from './claude-guide.js';
-import { sentBeforePress, unusableRun, type Issue, type ParamRole, type Status, type TargetResult } from './judge.js';
+import { sentBeforePress, unusableRun, type Issue, type PageLoadResult, type ParamRole, type Status, type TargetResult } from './judge.js';
 import type { ObservedEvent, RunResult } from './runner.js';
 import { whitelistToRows } from './whitelist-rows.js';
 import { mergeSkipped, type SkippedLike } from './skipped.js';
@@ -24,6 +24,8 @@ export interface XlsxInput {
   scenarios?: { name: string; targets: number; error?: string; skipped?: SkippedLike[] }[];
   skipped?: { reason: string; tag: string; text: string; href?: string }[];
   results: TargetResult[];
+  /** ページを開いたときの送信の判定（チェックしたときだけ） */
+  pageLoad?: PageLoadResult | null;
   /** 判定の前提になった実行設定（古い実行には無い） */
   settings?: AuditSettings;
   /** 照合に使ったホワイトリスト（観測のみ・古い実行には無い） */
@@ -40,6 +42,8 @@ export interface AuditSettings {
   stubNavigation: boolean;
   blockSend: boolean;
   ignoreEvents: string[];
+  /** ページを開いたときの送信もチェックしたか（古い実行には無い） */
+  checkPageLoad?: boolean;
   /** GA4 360 として判定したか（古い実行には無い＝標準） */
   ga360?: boolean;
   targetSelector: string;
@@ -60,7 +64,7 @@ export interface AuditSettings {
 export function pickSettings(c: AuditConfig): AuditSettings {
   return {
     normalRuns: c.normalRuns, waitAfterClickMs: c.waitAfterClickMs, flushWaitMs: c.flushWaitMs, clickWindowMs: c.clickWindowMs, settleMs: c.settleMs,
-    stubNavigation: c.stubNavigation, blockSend: c.blockSend, ignoreEvents: c.ignoreEvents, ga360: !!c.ga360,
+    stubNavigation: c.stubNavigation, blockSend: c.blockSend, ignoreEvents: c.ignoreEvents, checkPageLoad: !!c.checkPageLoad, ga360: !!c.ga360,
     targetSelector: c.targets.selector, targetExclude: c.targets.exclude, targetMax: c.targets.max, targetIframes: c.targets.iframes,
     allowHosts: c.network.allowHosts, allowUnsafeRequests: !!c.network.allowUnsafeRequests,
     excludeDangerous: c.excludeDangerous, excludeLogout: c.excludeLogout, viewport: c.viewport, userAgent: c.userAgent,
@@ -150,7 +154,8 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
   wb.creator = 'ga-click-audit';
   wb.created = new Date(input.startedAt);
   const results = [...input.results].sort((a, b) => a.target.index - b.target.index);
-  const count = (s: Status) => results.filter((r) => r.status === s).length;
+  const pageLoad = input.pageLoad ?? null;
+  const count = (s: Status) => [...results, ...(pageLoad ? [pageLoad] : [])].filter((r) => r.status === s).length;
   const summary = input.summary ?? { ng: count('ng'), warn: count('warn'), ok: count('ok'), targets: results.length };
   const blockedTotal = results.reduce((a, r) => a + r.runs.reduce((b, x) => b + (x.blockedCount ?? 0), 0), 0);
 
@@ -168,6 +173,7 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
     ['所要時間', input.durationMs ? `${Math.round(input.durationMs / 1000)}秒` : ''],
     ['照合', input.observeOnly ? 'ホワイトリスト未指定（観測のみ）' : 'ホワイトリストで照合'],
     ['要素数', summary.targets],
+    ...(pageLoad ? [['ページを開いたとき', `${STATUS_LABEL[pageLoad.status]}（${[...new Set(pageLoad.checks.map((c) => c.event.name))].join(', ') || '送信なし'}）`] as [string, string]] : []),
     ['NG', summary.ng],
     ['要確認', summary.warn],
     ['OK', summary.ok],
@@ -181,6 +187,7 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
     ['クリック後の受付時間', st.clickWindowMs ? `${st.clickWindowMs}ms（これより後の dataLayer.push で送られたイベントは判定外）` : '0（無効）'],
     ['読み込み後の待ち時間', `${st.settleMs}ms`],
     ['除外するイベント', st.ignoreEvents.join(', ')],
+    ['ページを開いたときの送信', st.checkPageLoad ? 'チェックする（page_view は除外するイベントに入っていても判定）' : 'チェックしない'],
     ['GA4のプロパティ', st.ga360 ? 'GA4 360（パラメータ値500文字・1イベント100個・ユーザープロパティ100個まで）' : '標準（パラメータ値100文字・1イベント25個・ユーザープロパティ25個まで）'],
     ['遷移先を空ページにする', yn(st.stubNavigation)],
     ['GA4への送信を止める', yn(st.blockSend)],
@@ -226,8 +233,8 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
   for (const line of [
     ['Claudeへの指示', 'このファイルを Claude（AI）に渡して分析させるときの指示と、各シート・用語の説明'],
     ['要素一覧', 'クリックした要素1つにつき1行。判定・送られたイベント・問題点'],
-    ['パラメータ明細', 'イベントのパラメータ1つにつき1行。ピボットテーブルで「イベント×パラメータ」を集計できます'],
-    ['問題一覧', '指摘1件につき1行。重大度・種類で絞り込めます'],
+    ['パラメータ明細', 'イベントのパラメータ1つにつき1行。ピボットテーブルで「イベント×パラメータ」を集計できます（番号が空の行は、ページを開いたときの送信）'],
+    ['問題一覧', '指摘1件につき1行。重大度・種類で絞り込めます（番号が空の行は、ページを開いたときの送信）'],
     ['実行明細', 'クリック1回で観測したイベント1件につき1行（判定外も含む）'],
     ['dataLayer', 'クリック1回の間の dataLayer.push 1件につき1行'],
     ['ホワイトリスト', '照合に使った計測仕様と、それぞれを観測した要素の数'],
@@ -308,9 +315,14 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
     { header: '判定', key: 'ok', width: 8 },
     { header: '備考', key: 'note', width: 30, wrap: true },
   ]);
-  for (const r of results) {
+  const LOAD_TEXT = 'ページを開いたとき';
+  const pmSources = [
+    ...(pageLoad ? [{ index: undefined as number | undefined, text: LOAD_TEXT, status: pageLoad.status, checks: pageLoad.checks }] : []),
+    ...results.map((r) => ({ index: r.target.index as number | undefined, text: r.target.text, status: r.status, checks: r.checks })),
+  ];
+  for (const r of pmSources) {
     for (const c of r.checks) {
-      const base = { index: r.target.index, text: clip(r.target.text), status: STATUS_LABEL[r.status], event: c.event.name, known: input.observeOnly ? '' : c.known ? 'はい' : 'いいえ' };
+      const base = { index: r.index, text: clip(r.text), status: STATUS_LABEL[r.status], event: c.event.name, known: input.observeOnly ? '' : c.known ? 'はい' : 'いいえ' };
       const rows = c.rows.length ? c.rows : [{ name: '', role: 'observed' as ParamRole, ok: true, value: undefined, note: 'パラメータなし' }];
       for (const p of rows) {
         const row = pm.addRow({ ...base, param: p.name, value: clip(p.value), role: p.name ? ROLE_LABEL[p.role] : '', ok: p.ok ? 'OK' : 'NG', note: clip(p.note) });
@@ -332,10 +344,12 @@ export async function buildXlsx(input: XlsxInput, opts: XlsxOptions = {}): Promi
     { header: '内容', key: 'message', width: 70, wrap: true },
   ]);
   const order: Record<Issue['level'], number> = { ng: 0, warn: 1, info: 2 };
-  const all = results.flatMap((r) => r.issues.map((i) => ({ r, i })))
-    .sort((a, b) => order[a.i.level] - order[b.i.level] || a.r.target.index - b.r.target.index);
-  for (const { r, i } of all) {
-    const row = is.addRow({ index: r.target.index, text: clip(r.target.text), level: LEVEL_LABEL[i.level], kind: ISSUE_LABEL[i.code] ?? i.code, code: i.code, event: i.event ?? '', message: clip(i.message) });
+  const all = [
+    ...(pageLoad ? pageLoad.issues.map((i) => ({ index: undefined as number | undefined, text: LOAD_TEXT, i })) : []),
+    ...results.flatMap((r) => r.issues.map((i) => ({ index: r.target.index as number | undefined, text: r.target.text, i }))),
+  ].sort((a, b) => order[a.i.level] - order[b.i.level] || (a.index ?? 0) - (b.index ?? 0));
+  for (const { index, text, i } of all) {
+    const row = is.addRow({ index, text: clip(text), level: LEVEL_LABEL[i.level], kind: ISSUE_LABEL[i.code] ?? i.code, code: i.code, event: i.event ?? '', message: clip(i.message) });
     paintStatus(row.getCell('level'));
   }
   if (!all.length) is.addRow({ message: '問題はありませんでした' });
@@ -455,7 +469,7 @@ function addWhitelistSheet(wb: ExcelJS.Workbook, input: XlsxInput, results: Targ
   }
   // 要素ごとに、送られたイベント名と、そのイベントに付いていたパラメータ
   const seen = new Map<string, { n: number; params: Map<string, number> }>();
-  for (const r of results) {
+  for (const r of [...results, ...(input.pageLoad ? [input.pageLoad] : [])]) {
     const perEl = new Map<string, Set<string>>();
     for (const c of r.checks) {
       const s = perEl.get(c.event.name) ?? new Set<string>();

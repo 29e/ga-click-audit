@@ -118,6 +118,36 @@ try {
     assert.equal(byText['もっと見る'], 'duplicate');
     assert.equal(byText['閉じる'], 'no_hit_gtm_click');
   });
+  await test('ページを開いたときの送信: page_view も判定し、下書き・Excel にも入る（オフなら記録しない）', async () => {
+    const cfg = { url: 'http://127.0.0.1:4791/index.html', ...quick, checkPageLoad: true };
+    const r = await runAuditWith({ config: resolveConfig(cfg), whitelist: wl, outputDir: path.join(out, 'pageload') }, { log: () => {}, only: [1] });
+    assert.ok(r.pageLoad, 'pageLoad がありません');
+    assert.equal(r.pageLoad!.status, 'ng');
+    assert.deepEqual(r.pageLoad!.checks.map((c) => c.event.name), ['page_view']);
+    // ページのURL・題名も page_view のパラメータとして判定する
+    assert.equal(r.pageLoad!.checks[0].event.params.page_location, 'http://127.0.0.1:4791/index.html');
+    assert.ok(r.pageLoad!.checks[0].event.params.page_title);
+    assert.ok(r.pageLoad!.issues.some((i) => i.code === 'unknown_event' && i.event === 'page_view'), JSON.stringify(r.pageLoad!.issues));
+    // 判定の数に「ページを開いたとき」も入る
+    assert.equal(r.summary.ng + r.summary.warn + r.summary.ok, r.summary.targets + 1);
+    assert.ok(r.draft.events.page_view, '下書きに page_view がありません');
+    const saved = JSON.parse(await readFile(path.join(out, 'pageload', 'results.json'), 'utf8'));
+    assert.equal(saved.pageLoad.status, 'ng');
+    assert.match(await readFile(path.join(out, 'pageload', 'index.html'), 'utf8'), /ページを開いたとき/);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.readFile(path.join(out, 'pageload', 'results.xlsx'));
+    const pmText = wb.getWorksheet('パラメータ明細')!.getSheetValues().flat().map(String).join('\n');
+    assert.match(pmText, /ページを開いたとき/);
+    // ホワイトリストに page_view を足せば OK になる
+    const pvParams = Object.keys(r.pageLoad!.checks[0].event.params);
+    const wl2 = { ...wl!, events: { ...wl!.events, page_view: { optional: pvParams } } };
+    const r2 = await runAuditWith({ config: resolveConfig(cfg), whitelist: wl2, outputDir: path.join(out, 'pageload2') }, { log: () => {}, only: [1] });
+    assert.equal(r2.pageLoad!.status, 'ok', JSON.stringify(r2.pageLoad!.issues));
+    // オフ（既定）なら記録しない
+    const r3 = await runAuditWith({ config: resolveConfig({ ...cfg, checkPageLoad: false }), whitelist: wl, outputDir: path.join(out, 'pageload3') }, { log: () => {}, only: [1] });
+    assert.equal(r3.pageLoad, null);
+    assert.equal(r3.summary.ng + r3.summary.warn + r3.summary.ok, r3.summary.targets);
+  });
   await test('Excel: Claudeへの指示を先頭に、要素・判定・パラメータ・問題・実行明細・ホワイトリストが入る（画像つきも作れる）', async () => {
     const dir = path.join(out, 'demo');
     const wb = new ExcelJS.Workbook();

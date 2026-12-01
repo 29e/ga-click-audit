@@ -58,6 +58,11 @@ export interface AuditConfig {
   /** 判定対象から外すイベント名（自動収集イベント等） */
   ignoreEvents: string[];
   /**
+   * true: ページを開いたときに送られたイベント（page_view など）も、ホワイトリストと GA4 の上限で判定する。
+   * page_view は ignoreEvents に入っていても判定する（クリックの判定では外したまま）
+   */
+  checkPageLoad: boolean;
+  /**
    * true: 対象のプロパティが GA4 360。パラメータ値 500 文字・1イベント100個・ユーザープロパティ100個
    * （標準は 100 文字・25個・25個）として判定する。
    * 送信の中身からは 360 かどうか分からないので、ここで指定する
@@ -168,6 +173,7 @@ const DEFAULTS: Omit<AuditConfig, 'url' | 'whitelist'> = {
   concurrency: 4,
   blockSend: true,
   ignoreEvents: ['page_view', 'user_engagement', 'session_start', 'first_visit', 'scroll'],
+  checkPageLoad: false,
   ga360: false,
   viewport: { width: 1280, height: 800 },
   locale: 'ja-JP',

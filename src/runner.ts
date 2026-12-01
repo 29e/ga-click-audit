@@ -127,6 +127,8 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
   const ctx: BrowserContext = await browser.newContext(contextBaseOptions(cfg));
   const state = {
     recording: false,
+    /** ページを開くところから GA4 送信だけを記録する（ページを開いたときの送信のチェック用。遷移の保留などはしない） */
+    loadCapture: false,
     clickAt: 0,
     mainPage: null as Page | null,
     hits: new Map<string, RawHit>(),
@@ -154,7 +156,7 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
     try { const path = new URL(u).pathname.slice(0, 2048); return cfg.collect.pathPatterns.some((p) => regexTest(p, path, 50)); } catch { return false; }
   };
   const addHit = (url: string, body: string | null, source: HitSource, origin: boolean) => {
-    if (!state.recording) return;
+    if (!state.recording && !state.loadCapture) return;
     if (typeof url !== 'string' || url.length > MAX_STR || (body !== null && (typeof body !== 'string' || body.length > MAX_STR))) return;
     // gtag の送信には連番(_s)が入るので、本当の重複送信は別キーになる。同じキー＝同じ送信を別経路で見たもの
     const key = `${url}\n${body ?? ''}`;
@@ -166,6 +168,8 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
     else if (h.netOrigin === undefined) h.netOrigin = origin;
   };
   const netOrigin = (r: import('playwright').Request) => {
+    // ページを開いたときの記録では、対象のページのメインフレームから出た送信だけを「このページの送信」とする（広告の iframe 等は除く）
+    if (state.loadCapture && !state.recording) { try { return r.frame() === state.mainPage?.mainFrame(); } catch { return false; } }
     let pg: Page | null = null;
     try { pg = r.frame().page(); } catch { /* service worker 等 */ }
     return (pg ? pg === state.mainPage : true) && state.docEpoch === 0;
@@ -177,7 +181,16 @@ async function openSession(browser: Browser, cfg: AuditConfig, mode: Mode) {
   // 'dl'（dataLayer）は判定の材料になるので、クリック元のメインタブのメインフレームからだけ受ける。
   await ctx.exposeBinding('__gaAuditReport', (src, p: any) => {
     try {
-      if (!state.recording || !p || typeof p !== 'object') return;
+      if (!p || typeof p !== 'object') return;
+      // ページを開いたときの記録中は、送信（hit）だけを受ける。対象のページのメインフレームから出たものだけを「このページの送信」とする
+      if (state.loadCapture && !state.recording) {
+        if (p.kind !== 'hit' || typeof p.url !== 'string' || !p.url || (p.body != null && typeof p.body !== 'string')) return;
+        let main = false;
+        try { main = src.page === state.mainPage && src.frame === src.page.mainFrame(); } catch { /* ページが閉じた */ }
+        addHit(p.url, p.body ?? null, 'page-hook', main);
+        return;
+      }
+      if (!state.recording) return;
       let isMain = false;
       try { isMain = src.frame === src.page.mainFrame(); } catch { /* ページが閉じた */ }
       // クリックしたフレーム（iframe の中をクリックしたときはその iframe。それ以外はメインフレーム）
@@ -358,6 +371,8 @@ export interface Snapshot {
   overview: Buffer;
   /** 要素ごとの切り抜き(JPEG) */
   crops: Map<number, Buffer>;
+  /** ページを開いてから落ち着くまでに出た GA4 送信（pageLoad を指定したときだけ） */
+  pageLoad?: { events: ObservedEvent[]; rawHits: RawHitRecord[] };
   pageSize: { width: number; height: number };
   /** 初期表示で、安全のためクリックしないことにした要素 */
   skipped: SkippedElement[];
@@ -463,16 +478,31 @@ async function cropInViewport(page: Page, t: Target): Promise<Buffer | null> {
  * 初期表示に加えて、シナリオごとに「手順を行ったあとの画面」からも集める。
  * crops=false なら切り抜きは撮らない（実行前の確認用。速い）。
  */
-export async function snapshot(browser: Browser, cfg: AuditConfig, opts: { crops?: boolean } = {}): Promise<Snapshot> {
+export async function snapshot(browser: Browser, cfg: AuditConfig, opts: { crops?: boolean; pageLoad?: boolean } = {}): Promise<Snapshot> {
   const withCrops = opts.crops !== false;
   const s = await openSession(browser, cfg, 'hold');
+  let pageLoad: Snapshot['pageLoad'];
   let targets: Target[];
   let overview: Buffer;
   const crops = new Map<number, Buffer>();
   let pageSize: { width: number; height: number };
   let skipped: SkippedElement[];
   try {
+    if (opts.pageLoad) { s.state.loadCapture = true; s.state.clickAt = Date.now(); }
     await gotoAndSettle(s.page, cfg);
+    if (opts.pageLoad) {
+      // gtag は送信をためてからまとめて送るので、ページが隠れた合図で吐き出させてから締める（クリックの前と同じ手順）
+      if (cfg.flushWaitMs > 0) {
+        await s.page.evaluate(`(${FLUSH_JS})()`).catch(() => {});
+        await s.page.waitForTimeout(cfg.flushWaitMs);
+        await s.page.evaluate(`(${UNFLUSH_JS})()`).catch(() => {});
+      }
+      s.state.loadCapture = false;
+      // page_view を見るための記録なので、判定から外すイベントに入っていても page_view は判定する
+      // page_view には、ページのURL・題名・参照元（page_location / page_title / page_referrer）も足して判定する
+      pageLoad = buildEvents(s.state.hits, cfg, { isIgnored: (n) => n !== 'page_view' && cfg.ignoreEvents.includes(n), pageFields: true });
+      s.state.hits.clear();
+    }
     const found = await enumerate(s.page, cfg);
     skipped = found.skipped;
     targets = found.targets.map((t, i) => ({ ...t, index: i + 1 }));
@@ -536,7 +566,7 @@ export async function snapshot(browser: Browser, cfg: AuditConfig, opts: { crops
       await ss.close();
     }
   }
-  return { targets, overview, crops, pageSize, skipped, scenarios };
+  return { targets, overview, crops, pageSize, skipped, scenarios, ...(pageLoad ? { pageLoad } : {}) };
 }
 
 /** 1要素を1回クリックして、その間に出たGA4送信とdataLayerを集める */
@@ -606,14 +636,25 @@ export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target
     await s.close();
   }
 
+  const { events, rawHits } = buildEvents(s.state.hits, cfg);
+  return { mode, error, rawHits, navigations: s.state.navigations, events, dataLayer: s.state.dataLayer,
+    ...(s.state.clickHit ? { clickHit: s.state.clickHit } : {}),
+    ...(s.state.pressT !== undefined ? { pressT: s.state.pressT } : {}),
+    ...(targetChanged ? { targetChanged } : {}),
+    ...(s.state.blockedCount ? { blockedRequests: s.state.blocked, blockedCount: s.state.blockedCount } : {}) };
+}
+
+/** 捕まえた送信をイベントに分ける。同じ送信を別の経路で見たもの・別の宛先に送った同じイベントは1件にまとめる */
+function buildEvents(raw: Map<string, RawHit>, cfg: AuditConfig, opts: { isIgnored?: (name: string) => boolean; pageFields?: boolean } = {}) {
+  const isIgnored = opts.isIgnored ?? ((n: string) => cfg.ignoreEvents.includes(n));
   const events: ObservedEvent[] = [];
   // GA4は同じイベントを複数の宛先（analytics.google.com と stats.g.doubleclick.net 等）に送ることがある。
   // 測定ID・連番(_s)・内容が同じものは1件にまとめる
   const byKey = new Map<string, ObservedEvent>();
-  const hits = mergeBodilessHits([...s.state.hits.values()]);
+  const hits = mergeBodilessHits([...raw.values()]);
   for (const h of [...hits].sort((a, b) => a.t - b.t)) {
     let parsed: ReturnType<typeof parseCollect> = [];
-    try { parsed = parseCollect(h.url, h.body); } catch { /* 1件の不正な送信で全体を落とさない */ }
+    try { parsed = parseCollect(h.url, h.body, { pageFields: opts.pageFields }); } catch { /* 1件の不正な送信で全体を落とさない */ }
     for (const { hitSeq, ...ev } of parsed) {
       const key = hitSeq ? `${ev.measurementId}|${hitSeq}|${ev.name}|${JSON.stringify(ev.params)}` : null;
       const dup = key ? byKey.get(key) : undefined;
@@ -623,18 +664,14 @@ export async function runOnce(browser: Browser, cfg: AuditConfig, target: Target
         t: h.t,
         sources: [...h.sources].sort(),
         onOrigin: h.hookOrigin ?? h.netOrigin ?? true,
-        ignored: cfg.ignoreEvents.includes(ev.name),
+        ignored: isIgnored(ev.name),
       };
       if (key) byKey.set(key, oe);
       events.push(oe);
     }
   }
-  const rawHits = hits.map((h) => ({ url: h.url, body: h.body, t: h.t, sources: [...h.sources].sort() }));
-  return { mode, error, rawHits, navigations: s.state.navigations, events, dataLayer: s.state.dataLayer,
-    ...(s.state.clickHit ? { clickHit: s.state.clickHit } : {}),
-    ...(s.state.pressT !== undefined ? { pressT: s.state.pressT } : {}),
-    ...(targetChanged ? { targetChanged } : {}),
-    ...(s.state.blockedCount ? { blockedRequests: s.state.blocked, blockedCount: s.state.blockedCount } : {}) };
+  const rawHits: RawHitRecord[] = hits.map((h) => ({ url: h.url, body: h.body, t: h.t, sources: [...h.sources].sort() }));
+  return { events, rawHits };
 }
 
 /** 簡易ワーカープール */

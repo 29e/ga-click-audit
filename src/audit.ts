@@ -3,7 +3,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 import { launchBrowser } from './browser.js';
 import { loadConfig, type AuditConfig, type Whitelist } from './config.js';
-import { draftWhitelist, judge, type TargetResult } from './judge.js';
+import { draftWhitelist, judge, judgePageLoad, type PageLoadResult, type TargetResult } from './judge.js';
 import { buildXlsx, pickSettings } from './export-xlsx.js';
 import { mergeSkipped } from './skipped.js';
 import { renderReport } from './report.js';
@@ -20,10 +20,12 @@ export interface AuditOptions {
   signal?: AbortSignal;
 }
 
+/** ng / warn / ok は、クリックした要素と「ページを開いたとき」（チェックしたときだけ）の判定の数 */
 export interface AuditSummary { ng: number; warn: number; ok: number; targets: number }
 
 export interface AuditOutput {
   results: TargetResult[];
+  pageLoad: PageLoadResult | null;
   summary: AuditSummary;
   htmlPath: string;
   draft: Whitelist;
@@ -52,7 +54,8 @@ export async function runAuditWith(
     check();
     log(`対象ページを読み込み: ${config.url}`);
     progress({ phase: 'snapshot', done: 0, total: 0 });
-    const snap = await snapshot(browser, config);
+    if (config.checkPageLoad) log('ページを開いたときの送信（page_view など）も記録します');
+    const snap = await snapshot(browser, config, { pageLoad: config.checkPageLoad });
     for (const sc of snap.scenarios) {
       if (sc.error) log(`シナリオ「${sc.name}」: ${sc.error}（このシナリオの要素は対象にしません）`);
       else log(`シナリオ「${sc.name}」: クリック対象 ${sc.targets} 件`);
@@ -78,15 +81,18 @@ export async function runAuditWith(
     progress({ phase: 'report', done, total: jobs.length });
     const results: TargetResult[] = targets.map((t) =>
       judge(t, runs.filter((x) => x.index === t.index).map((x) => x.r), whitelist, { clickWindowMs: config.clickWindowMs, ga360: config.ga360 }));
+    const pageLoad = snap.pageLoad ? judgePageLoad(snap.pageLoad.events, whitelist, { ga360: config.ga360 }) : null;
+    if (pageLoad) log(`ページを開いたとき: ${{ ng: 'NG', warn: '要確認', ok: 'OK' }[pageLoad.status]}（${pageLoad.checks.map((c) => c.event.name).join(', ') || '送信なし'}）`);
 
     await mkdir(outputDir, { recursive: true });
-    const html = renderReport({ config, results, overview: snap.overview, scenarios: snap.scenarios, skipped: mergeSkipped(snap.skipped, snap.scenarios), crops: snap.crops, startedAt, durationMs: Date.now() - startedAt.getTime(), observeOnly: !whitelist });
+    const html = renderReport({ config, results, pageLoad, overview: snap.overview, scenarios: snap.scenarios, skipped: mergeSkipped(snap.skipped, snap.scenarios), crops: snap.crops, startedAt, durationMs: Date.now() - startedAt.getTime(), observeOnly: !whitelist });
     const htmlPath = path.join(outputDir, 'index.html');
     await writeFile(htmlPath, html);
+    const judged = [...results, ...(pageLoad ? [pageLoad] : [])];
     const summary: AuditSummary = {
-      ng: results.filter((r) => r.status === 'ng').length,
-      warn: results.filter((r) => r.status === 'warn').length,
-      ok: results.filter((r) => r.status === 'ok').length,
+      ng: judged.filter((r) => r.status === 'ng').length,
+      warn: judged.filter((r) => r.status === 'warn').length,
+      ok: judged.filter((r) => r.status === 'ok').length,
       targets: results.length,
     };
     const durationMs = Date.now() - startedAt.getTime();
@@ -106,6 +112,8 @@ export async function runAuditWith(
       /** 照合に使ったホワイトリスト（Excel の「ホワイトリスト」シートに出す） */
       whitelist,
       results,
+      /** ページを開いたときの送信の判定（checkPageLoad のときだけ） */
+      ...(pageLoad ? { pageLoad } : {}),
     };
     await writeFile(path.join(outputDir, 'results.json'), JSON.stringify(resultsFile, null, 2));
     // 切り抜き画像を残す（Excel に画像つきで書き出すときに使う）
@@ -117,13 +125,13 @@ export async function runAuditWith(
     }
     // Excel（画像なし）も毎回出しておく。画像つきは管理画面から
     await writeFile(path.join(outputDir, 'results.xlsx'), await buildXlsx(resultsFile));
-    const draft = draftWhitelist(results);
+    const draft = draftWhitelist(results, pageLoad);
     await writeFile(path.join(outputDir, 'whitelist.draft.yml'),
       '# 観測したイベントから自動生成した下書き。毎回付いていたパラメータ=required / 一部だけ=optional\n' + YAML.stringify(draft));
     log(`NG ${summary.ng} / 要確認 ${summary.warn} / OK ${summary.ok}`);
     log(`レポート: ${htmlPath}`);
     progress({ phase: 'done', done, total: jobs.length });
-    return { results, summary, htmlPath, draft, browserLabel: label };
+    return { results, pageLoad, summary, htmlPath, draft, browserLabel: label };
   } finally {
     await browser.close().catch(() => {});
   }

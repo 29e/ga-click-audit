@@ -311,13 +311,49 @@ export function judge(target: Target, runs: RunResult[], wl: Whitelist | null, o
   return { target, status, issues, checks, otherEvents, gtmClick, navigations, runs };
 }
 
+/** ページを開いたときの送信の判定（クリックの判定とは別に、ページに1つ） */
+export interface PageLoadResult {
+  status: Status;
+  issues: Issue[];
+  /** 判定したイベント（同じ名前・同じ内容は1つ） */
+  checks: EventCheck[];
+  /** 判定外（判定から外すイベント・広告などの別フレームからの送信） */
+  otherEvents: ObservedEvent[];
+  /** 判定したイベントの送信（同じものの重複も含む） */
+  events: ObservedEvent[];
+}
+
+/** ページを開いてから落ち着くまでに送られたイベント（page_view など）を、ホワイトリストと GA4 の上限で判定する */
+export function judgePageLoad(events: ObservedEvent[], wl: Whitelist | null, opts: JudgeOptions = {}): PageLoadResult {
+  const issues: Issue[] = [];
+  const base = events.filter((e) => e.onOrigin && !e.ignored);
+  for (const [name, n] of countByName(base)) {
+    if (n > 1) issues.push({ level: 'warn', code: 'duplicate', event: name, message: `${name}: ページを開いたときに ${n} 回送信` });
+  }
+  const checks: EventCheck[] = [];
+  const seen = new Set<string>();
+  for (const ev of base) {
+    const key = eventKey(ev);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const r = checkEvent(ev, wl, ga4Limits(opts.ga360));
+    checks.push(r.check);
+    issues.push(...r.issues);
+  }
+  if (!base.some((e) => e.name === 'page_view')) {
+    issues.push({ level: 'warn', code: 'no_hit', event: 'page_view', message: 'ページを開いたときに page_view が送られていない → GA4 の設定タグが動いていないか、送信が遅れている（「読み込み後の待ち時間」を延ばすと見える場合があります）' });
+  }
+  const status: Status = issues.some((i) => i.level === 'ng') ? 'ng' : issues.some((i) => i.level === 'warn') ? 'warn' : 'ok';
+  return { status, issues, checks, otherEvents: events.filter((e) => !e.onOrigin || e.ignored), events: base };
+}
+
 /**
  * 観測したイベントからホワイトリストの下書きを作る。
  * 毎回付いていたパラメータを required、一部でだけ付いていたものを optional にする。
  */
-export function draftWhitelist(results: TargetResult[]): Whitelist {
+export function draftWhitelist(results: TargetResult[], pageLoad?: PageLoadResult | null): Whitelist {
   const seen = new Map<string, { n: number; params: Map<string, number> }>();
-  for (const r of results) {
+  for (const r of [...results, ...(pageLoad ? [pageLoad] : [])]) {
     for (const c of r.checks) {
       const e = seen.get(c.event.name) ?? { n: 0, params: new Map() };
       e.n++;

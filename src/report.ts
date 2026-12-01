@@ -1,5 +1,5 @@
 import type { AuditConfig } from './config.js';
-import type { ParamRole, Status, TargetResult } from './judge.js';
+import type { EventCheck, PageLoadResult, ParamRole, Status, TargetResult } from './judge.js';
 import type { ObservedEvent, RunResult, ScenarioInfo, SkippedElement } from './runner.js';
 import { DEVICE_LABEL } from './devices.js';
 
@@ -17,7 +17,7 @@ function runSummary(r: RunResult, i: number): string {
   return `<tr><th>${label}</th><td>${r.error ? `<span class="bad">失敗: ${esc(r.error)}</span>` : names}</td></tr>`;
 }
 
-function eventTable(r: TargetResult): string {
+function eventTable(r: { checks: EventCheck[] }): string {
   if (!r.checks.length) return '';
   return r.checks.map((c) => `
     <div class="ev">
@@ -68,6 +68,24 @@ function card(r: TargetResult, crop: Buffer | undefined): string {
   </article>`;
 }
 
+/** ページを開いたときの送信（page_view など）の判定 */
+function loadCard(r: PageLoadResult): string {
+  const sent = r.events.length
+    ? r.events.map((e) => `${esc(e.name)}<small>(${e.t}ms${e.sources.includes('network') ? '' : '・通信なし'})</small>`).join(', ')
+    : '<span class="muted">なし</span>';
+  return `
+  <article class="card load st-${r.status}" data-status="${r.status}" id="pageload">
+    <div class="body">
+      <h3><span class="tag ${r.status}">${STATUS_LABEL[r.status]}</span> ページを開いたとき</h3>
+      <div class="meta">ページを開いてから落ち着くまでに送られたイベント（page_view など）。クリックとは別に判定しています</div>
+      ${r.issues.length ? `<ul class="issues">${r.issues.map((i) => `<li class="${i.level}">${esc(i.message)}</li>`).join('')}</ul>` : ''}
+      ${eventTable(r)}
+      ${r.otherEvents.length ? `<div class="muted small">判定外: ${r.otherEvents.map((e) => `${esc(e.name)}${e.onOrigin ? '' : '（別のフレーム）'}`).join(', ')}</div>` : ''}
+      <details><summary>送信の順番</summary><div class="small">${sent}</div></details>
+    </div>
+  </article>`;
+}
+
 function scenarioNotice(list: ScenarioInfo[] | undefined): string {
   const bad = (list ?? []).filter((x) => x.error);
   if (!bad.length) return '';
@@ -82,6 +100,8 @@ function skippedNotice(list: SkippedElement[] | undefined): string {
 export function renderReport(opts: {
   config: AuditConfig;
   results: TargetResult[];
+  /** ページを開いたときの送信の判定（チェックしたときだけ） */
+  pageLoad?: PageLoadResult | null;
   overview: Buffer;
   scenarios?: ScenarioInfo[];
   skipped?: SkippedElement[];
@@ -91,7 +111,8 @@ export function renderReport(opts: {
   observeOnly: boolean;
 }): string {
   const { config, results } = opts;
-  const count = (s: Status) => results.filter((r) => r.status === s).length;
+  const judged: { status: Status }[] = [...results, ...(opts.pageLoad ? [opts.pageLoad] : [])];
+  const count = (s: Status) => judged.filter((r) => r.status === s).length;
   const order: Record<Status, number> = { ng: 0, warn: 1, ok: 2 };
   const sorted = [...results].sort((a, b) => order[a.status] - order[b.status] || a.target.index - b.target.index);
   return `<!doctype html>
@@ -114,6 +135,7 @@ export function renderReport(opts: {
   .overview img { max-width:100%; max-height:70vh; display:block; margin:8px auto 0; border:1px solid var(--line); }
   .card { display:grid; grid-template-columns:minmax(0,380px) minmax(0,1fr); gap:16px; background:var(--card); border:1px solid var(--line); border-left:6px solid var(--line); border-radius:8px; padding:16px; margin-bottom:12px; }
   .card.st-ng { border-left-color:var(--ng); } .card.st-warn { border-left-color:var(--warn); } .card.st-ok { border-left-color:var(--ok); }
+  .card.load { grid-template-columns:minmax(0,1fr); }
   .shot img { width:100%; border:1px solid var(--line); border-radius:4px; }
   .noshot { border:1px dashed var(--line); border-radius:4px; padding:24px 12px; text-align:center; color:var(--muted); font-size:13px; }
   .noshot span { font-size:11px; }
@@ -145,7 +167,7 @@ export function renderReport(opts: {
   <h1>GAクリック監査レポート</h1>
   <div class="small muted"><code>${esc(config.url)}</code> ・ <b>${DEVICE_LABEL[config.device]}</b> ・ ${opts.startedAt.toLocaleString('ja-JP')} ・ ${(opts.durationMs / 1000).toFixed(1)}秒 ・ 通常モード ${config.normalRuns} 回 + 遷移停止モード 1 回 / 要素${opts.observeOnly ? ' ・ <b>ホワイトリスト未指定（パラメータは観測のみ・照合なし）</b>' : ''}</div>
   <div class="summary">
-    <button class="filter on" data-f="all">すべて ${results.length}</button>
+    <button class="filter on" data-f="all">すべて ${judged.length}</button>
     <button class="filter" data-f="ng">NG ${count('ng')}</button>
     <button class="filter" data-f="warn">要確認 ${count('warn')}</button>
     <button class="filter" data-f="ok">OK ${count('ok')}</button>
@@ -156,6 +178,7 @@ export function renderReport(opts: {
   ${skippedNotice(opts.skipped)}
   <details class="overview"><summary>ページ全体（番号＝下の各カード）</summary><img src="${img(opts.overview)}" alt="全体図"></details>
   ${(opts.scenarios ?? []).filter((x) => x.overview).map((x) => `<details class="overview"><summary>シナリオ「${esc(x.name)}」の画面（${x.targets}件）</summary><img src="${img(x.overview!)}" alt="${esc(x.name)}"></details>`).join('')}
+  ${opts.pageLoad ? loadCard(opts.pageLoad) : ''}
   ${sorted.map((r) => card(r, opts.crops.get(r.target.index))).join('')}
 </main>
 <script>
