@@ -7,6 +7,7 @@ import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { serve } from './serve.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WIN = process.platform === 'win32';
@@ -75,16 +76,17 @@ function run(cmd, args, opts = {}) {
 
 const lockFile = path.join(ROOT, 'package-lock.json');
 const marker = path.join(ROOT, 'node_modules', '.ga-click-audit-installed');
-const lockHash = createHash('sha256').update(readFileSync(lockFile)).digest('hex');
-const hasModules = ['tsx', 'playwright', 'yaml', 'exceljs'].every((m) => existsSync(path.join(ROOT, 'node_modules', m, 'package.json')));
-function installedAlready() {
-  if (!hasModules) return false;
+const lockHashNow = () => createHash('sha256').update(readFileSync(lockFile)).digest('hex');
+const lockHash = lockHashNow();
+const hasModules = () => ['tsx', 'playwright', 'yaml', 'exceljs'].every((m) => existsSync(path.join(ROOT, 'node_modules', m, 'package.json')));
+function installedAlready(lockHash) {
+  if (!hasModules()) return false;
   try { return readFileSync(marker, 'utf8').trim() === lockHash; } catch { /* 印がない */ }
   // 自分で npm install した場合（印がない）は、npm の記録が package-lock.json より新しければ入っているとみなす
   try { return statSync(path.join(ROOT, 'node_modules', '.package-lock.json')).mtimeMs >= statSync(lockFile).mtimeMs; } catch { return false; }
 }
 
-if (!installedAlready()) {
+if (!installedAlready(lockHash)) {
   say('はじめての起動（または更新のあと）なので、必要な部品をダウンロードします。数分かかります…\n');
   const code = await run(WIN ? 'npm.cmd' : 'npm', ['ci', '--no-audit', '--no-fund']);
   if (code !== 0) {
@@ -121,13 +123,16 @@ if (!(bundled && existsSync(bundled)) && !browserCandidates().some((p) => exists
 // ---- 管理画面のサーバー ----
 say('GA Click Audit を起動します。管理画面がブラウザで開きます。');
 say('終了するときは、この画面を閉じてください。\n');
-const server = spawn(process.execPath, ['--import', 'tsx', path.join(ROOT, 'src', 'server.ts')], { cwd: ROOT, stdio: 'inherit' });
-// Ctrl+C などで止めるときは、サーバーを止めてから（終わるのを待って）終わる
-process.on('SIGINT', () => server.kill('SIGINT'));
-process.on('SIGTERM', () => server.kill('SIGTERM'));
-server.on('exit', (code, signal) => {
-  // Windows で Ctrl+C したときは 0xC000013A（STATUS_CONTROL_C_EXIT）で終わる
-  if (signal === 'SIGINT' || signal === 'SIGTERM' || code === 0 || code === 0xC000013A) process.exit(0);
-  console.error('\nエラーで終了しました。上に出ているメッセージを確認してください。');
-  process.exit(code || 1);
+// 管理画面の「再起動」で起動し直す前に、更新で部品が変わっていれば入れ直す
+const { code, signal } = await serve({
+  beforeRestart: async () => {
+    const hash = lockHashNow();
+    if (installedAlready(hash)) return;
+    say('更新で部品が変わったので、入れ直します…\n');
+    if (await run(WIN ? 'npm.cmd' : 'npm', ['ci', '--no-audit', '--no-fund']) === 0) writeFileSync(marker, hash);
+  },
 });
+// Windows で Ctrl+C したときは 0xC000013A（STATUS_CONTROL_C_EXIT）で終わる
+if (signal === 'SIGINT' || signal === 'SIGTERM' || code === 0 || code === 0xC000013A) process.exit(0);
+console.error('\nエラーで終了しました。上に出ているメッセージを確認してください。');
+process.exit(code || 1);

@@ -128,6 +128,9 @@ try {
     assert.equal(st.runs.length, 2);
     assert.equal(st.queued.length, 1);
     assert.equal(st.maxParallel, 2);
+    // 起動処理（scripts/serve.mjs）の下でないと、画面から再起動はできない
+    assert.equal(st.canRestart, false);
+    assert.equal((await fetch(`${B}/api/restart`, { method: 'POST', headers: json, body: '{}' })).status, 409);
     // 同じ設定は二重に始めない
     assert.equal((await fetch(`${B}/api/projects/${ids[0]}/runs`, { method: 'POST', headers: json, body: '{}' })).status, 409);
     assert.equal((await fetch(`${B}/api/projects/${ids[2]}/runs`, { method: 'POST', headers: json, body: '{}' })).status, 409);

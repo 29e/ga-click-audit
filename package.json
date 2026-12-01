@@ -4,7 +4,7 @@
   "description": "Click every UI element, capture the GA4 events GTM sends, check them against a whitelist and report with marked screenshots",
   "main": "dist/audit.js",
   "scripts": {
-    "start": "tsx src/server.ts",
+    "start": "node scripts/serve.mjs",
     "setup": "npm install && npx playwright install chromium",
     "build": "tsc",
     "typecheck": "tsc --noEmit",

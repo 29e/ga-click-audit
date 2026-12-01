@@ -40,7 +40,34 @@ function renderSidebar() {
       state.groups.map((g) => groupLink(g.id, g.name)),
       loose ? groupLink(null, '未分類') : null,
       !state.groups.length && !loose ? h('div', { class: 'side-label' }, 'まだありません') : null),
-    h('div', { class: 'side-foot' }, h('button', { class: 'btn primary', onclick: newGroup }, icon('plus'), '新しいプロジェクト')));
+    h('div', { class: 'side-foot' },
+      h('button', { class: 'btn primary', onclick: newGroup }, icon('plus'), '新しいプロジェクト'),
+      state.canRestart ? h('button', { class: 'btn ghost sm side-restart', onclick: restartServer, disabled: restarting,
+        title: '更新（git pull など）のあとに、新しい版で動かし直します' }, icon('refresh', restarting ? 'spin' : ''), restarting ? '再起動しています…' : '管理画面を再起動') : null));
+}
+
+// ---------- 再起動（更新のあとに新しい版で動かし直す） ----------
+let restarting = false;
+async function restartServer() {
+  if (restarting) return;
+  if (isDirty() && !(await confirmDialog({ title: '保存していない変更があります', body: '再起動すると、この画面の変更は失われます。', ok: '破棄して再起動', danger: true }))) return;
+  const ok = await confirmDialog({
+    title: '管理画面を再起動しますか？',
+    body: '更新（git pull など）のあとに、新しい版で動かし直します。設定や結果は消えません。監査・巡回の実行中や順番待ちがあるあいだは再起動できません。',
+    ok: '再起動',
+  });
+  if (!ok) return;
+  try { await api('POST', '/api/restart', {}); } catch (e) { toast(e.message, 'error'); return; }
+  restarting = true;
+  renderSidebar();
+  // 落ちたのを確かめてから、上がるのを待って読み込み直す（起動処理が同じポートで起動し直す）
+  const alive = () => fetch('/api/status', { cache: 'no-store' }).then((r) => r.ok, () => false);
+  const until = async (want, ms) => { for (const end = Date.now() + ms; Date.now() < end;) { if (await alive() === want) return true; await new Promise((r) => setTimeout(r, 500)); } return false; };
+  await until(false, 10_000);
+  if (await until(true, 60_000)) { location.reload(); return; }
+  restarting = false;
+  renderSidebar();
+  toast('再起動に時間がかかっています。ターミナル（起動したときの画面）にエラーが出ていないか確認してください', 'error');
 }
 
 // ---------- 実行中バナー（どのページにいても見える） ----------

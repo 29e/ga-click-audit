@@ -66,6 +66,7 @@ code { font: 12px var(--mono); background: var(--sunken); padding: 1px 5px; bord
 .dot.ng { background: var(--st-ng); } .dot.warn { background: var(--st-warn); } .dot.ok { background: var(--st-ok); }
 .side-foot { margin-top: auto; padding: 12px; border-top: 1px solid #222937; }
 .side-foot .btn { width: 100%; justify-content: center; }
+.side-foot .side-restart { margin-top: 8px; color: #9aa4b5; }
 
 /* ---------- ページ見出し ---------- */
 .crumbs { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); margin-bottom: 10px; flex-wrap: wrap; }

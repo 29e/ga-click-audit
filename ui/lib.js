@@ -187,6 +187,7 @@ export async function fetchStatus() {
   state.queued = s.queued || [];
   state.maxParallel = s.maxParallel || state.maxParallel;
   state.crawling = s.crawling;
+  state.canRestart = !!s.canRestart;
   return s;
 }
 export async function refreshProjects() {

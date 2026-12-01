@@ -50,6 +50,27 @@ try {
     // 別のポートで2つ目のサーバーが立っていない
     assert.equal(await fetch(`http://127.0.0.1:${PORT + 1}/api/status`).then(() => true, () => false), false);
   });
+
+  await test('起動処理: 管理画面の「再起動」で、同じポートで起動し直す（ブラウザは開き直さない）', async () => {
+    const { readFile } = await import('node:fs/promises');
+    const token = (await readFile(path.join(data, 'server-token'), 'utf8')).trim();
+    const headers = { cookie: `gca_session=${token}`, 'content-type': 'application/json' };
+    const B = `http://127.0.0.1:${PORT}`;
+    const before = await (await fetch(`${B}/api/status`, { headers })).json();
+    assert.equal(before.canRestart, true);
+    const mark = out.length;
+    assert.equal((await fetch(`${B}/api/restart`, { method: 'POST', headers, body: '{}' })).status, 200);
+    // 一度止まってから、同じポートで上がる
+    let down = false, up = false;
+    for (let i = 0; i < 240 && !up; i++) {
+      const st = await fetch(`${B}/api/status`, { headers }).then((r) => r.status, () => 0);
+      if (st === 0) down = true; else if (down && st === 200) up = true;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    assert.ok(down && up, `再起動しません\n${out.slice(mark)}`);
+    assert.match(out.slice(mark), /再起動します/);
+    assert.equal(first.exitCode, null, '起動処理が終わってしまった');
+  });
 } finally {
   killTree(first);
   await new Promise((r) => setTimeout(r, 1000));

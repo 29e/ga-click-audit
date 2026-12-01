@@ -740,7 +740,24 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
       queued: runQueue.map((q) => ({ projectId: q.projectId, projectName: q.projectName, device: q.opts.device, queuedAt: q.queuedAt })),
       maxParallel: MAX_PARALLEL,
       crawling: cmeta ? withCrawlLive(cmeta) : null, platform: process.platform,
+      canRestart: canRestart(),
     });
+  }
+
+  // 管理画面からの再起動（npm start / 起動ファイルで起動したときだけ。起動処理が同じポートで起動し直す）
+  if (p === '/api/restart' && m === 'POST') {
+    if (!canRestart()) throw new HttpError(409, 'この起動方法では画面から再起動できません。ターミナルで止めて、もう一度起動してください');
+    const busy = [
+      live.size ? `監査の実行中（${live.size}件）` : '',
+      runQueue.length ? `順番待ち（${runQueue.length}件）` : '',
+      crawlLive.size ? 'サイトの巡回中' : '',
+      captures.size || crawlLogins.size ? 'ログイン用のブラウザを開いている' : '',
+    ].filter(Boolean);
+    if (busy.length) throw new HttpError(409, `${busy.join('・')}ため、再起動できません。終わってからもう一度押してください`);
+    send(res, 200, { ok: true, port });
+    // 応答を返しきってから、起動処理に合図して終わる
+    setTimeout(() => { process.send!({ type: 'restart', port }, () => process.exit(0)); }, 100);
+    return;
   }
 
   // 選んだ設定をまとめて実行（上限を超えた分は順番待ち）
@@ -1030,6 +1047,9 @@ function openBrowser(u: string) {
     : process.platform === 'darwin' ? ['open', [u]] : ['xdg-open', [u]];
   try { spawn(cmd, args as string[], { stdio: 'ignore', detached: true }).unref(); } catch { /* 開けなくても URL は表示している */ }
 }
+
+/** 起動処理（scripts/serve.mjs）の下で動いていて、終わったら起動し直してもらえるか */
+const canRestart = () => process.env.GA_AUDIT_SUPERVISED === '1' && typeof process.send === 'function';
 
 async function recoverStaleRuns() {
   for (const r of await listRuns()) {
