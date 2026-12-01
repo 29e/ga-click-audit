@@ -864,6 +864,22 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     }
     return send(res, 200, { moved });
   }
+  /** 監査の設定をまとめて削除する（実行履歴・ホワイトリスト・ログイン状態も消える。順番待ちからも外す） */
+  if (p === '/api/projects/delete' && m === 'POST') {
+    const b = await body<{ ids?: string[] }>(req);
+    if (!Array.isArray(b.ids) || !b.ids.length) throw new HttpError(400, '削除する設定を選んでください');
+    if (live.size) throw new HttpError(409, '監査の実行中は削除できません');
+    let removed = 0;
+    for (const id of b.ids) {
+      const pr = typeof id === 'string' ? await getProject(id).catch(() => null) : null;
+      if (!pr) continue;
+      for (let i = runQueue.length - 1; i >= 0; i--) if (runQueue[i].projectId === pr.id) runQueue.splice(i, 1);
+      await stopCapture(pr.id);
+      await deleteProject(pr.id);
+      removed++;
+    }
+    return send(res, 200, { removed });
+  }
   if (p === '/api/projects' && m === 'POST') {
     const b = await body<{ name?: string; config?: ProjectConfig; demo?: boolean; groupId?: string }>(req);
     const now = new Date().toISOString();

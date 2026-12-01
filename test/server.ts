@@ -403,6 +403,12 @@ try {
     await post('/api/projects/move', { ids: [b.id], groupId: null });
     assert.equal((await (await fetch(`${B}/api/projects/${b.id}`)).json()).groupId, undefined);
     assert.equal((await post('/api/projects/move', { ids: [] })).status, 400);
+    // まとめて削除（無い ID は数えない）
+    const d1 = await (await post('/api/projects', { name: 'D1', config: { url: 'https://d.example/1' } })).json();
+    const d2 = await (await post('/api/projects', { name: 'D2', config: { url: 'https://d.example/2' } })).json();
+    assert.equal((await (await post('/api/projects/delete', { ids: [d1.id, d2.id, 'abcdef123456'] })).json()).removed, 2);
+    for (const id of [d1.id, d2.id]) assert.equal((await fetch(`${B}/api/projects/${id}`)).status, 404);
+    assert.equal((await post('/api/projects/delete', { ids: [] })).status, 400);
     // 設定の保存でもプロジェクトを変えられる（groupId を送らなければそのまま）
     const putA = await (await fetch(`${B}/api/projects/${a.id}`, { method: 'PUT', headers: json, body: JSON.stringify({ name: 'A', config: { url: 'https://a.example/x' } }) })).json();
     assert.equal(putA.groupId, g.id);

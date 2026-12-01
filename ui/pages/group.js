@@ -204,7 +204,30 @@ export async function groupPage(root, gid) {
       h('b', { class: 'small' }, `${picked.size}件を選択中`),
       h('div', { class: 'btn-group' }, runBtn, runDev),
       h('span', { class: 'bulk-sep' }), dest, moveBtn,
+      h('span', { class: 'bulk-sep' }),
+      h('button', { class: 'btn ghost danger', onclick: removePicked }, icon('trash'), '削除'),
       h('button', { class: 'btn ghost sm', onclick: () => { picked.clear(); render(); } }, '選択を外す')));
+  }
+
+  // 選んだ設定をまとめて削除する（実行履歴・ホワイトリスト・ログイン状態も消える）
+  async function removePicked() {
+    const list = [...picked].map((id) => state.projects.find((x) => x.id === id)).filter(Boolean);
+    if (!list.length) return;
+    if (state.runs.length) { toast('監査の実行中は削除できません。終わってからもう一度お試しください', 'error'); return; }
+    const names = list.slice(0, 5).map((p) => `・${p.name}`).join('\n') + (list.length > 5 ? `\nほか ${list.length - 5} 件` : '');
+    const ok = await confirmDialog({
+      title: `${list.length}件のURLを削除しますか？`,
+      body: `${names}\n\n実行履歴・ホワイトリスト・保存したログイン状態もすべて削除されます。元に戻せません。`,
+      ok: '削除する', danger: true,
+    });
+    if (!ok) return;
+    try {
+      const r = await api('POST', '/api/projects/delete', { ids: list.map((p) => p.id) });
+      picked.clear();
+      await fetchStatus().catch(() => {});
+      await refreshProjects();
+      toast(`${r.removed}件を削除しました`);
+    } catch (e) { toast(e.message, 'error'); }
   }
 
   const empty = () => h('div', { class: 'card' }, h('div', { class: 'empty-state' },
