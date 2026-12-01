@@ -380,7 +380,12 @@ export async function crawlPage(root, id) {
         const res = await api('POST', `/api/crawls/${c.id}/projects`, { patterns: [...picked] });
         await refreshProjects();
         const dg = res.groupId && state.groups.find((g) => g.id === res.groupId);
-        toast(`${res.created.length} 件の設定を「${dg ? dg.name : '未分類'}」に作りました`);
+        const dest = dg ? dg.name : '未分類';
+        const sk = res.skipped || [];
+        toast(res.created.length
+          ? `${res.created.length} 件の設定を「${dest}」に作りました${sk.length ? `（同じURLの設定がすでにある ${sk.length} 件は作りませんでした）` : ''}`
+          : `選んだ ${sk.length} 件は、どれも「${dest}」に同じURLの設定がすでにあるので、作りませんでした`, res.created.length ? 'info' : 'error');
+        if (sk.length) toast(`作らなかったURL: ${sk.slice(0, 5).map((x) => x.existing === x.pattern ? x.pattern : `${x.pattern}（既存の「${x.existing}」と同じ）`).join('、')}${sk.length > 5 ? ` ほか ${sk.length - 5} 件` : ''}`, 'error');
         for (const note of res.notes || []) toast(note, 'error');
         c = await api('GET', `/api/crawls/${c.id}`);
         draw();

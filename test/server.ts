@@ -299,6 +299,14 @@ try {
     assert.equal(raw.groupId, dest.id); // 巡回で選んだプロジェクトに入る
     assert.match(raw.config.url, /\/demo-site\/next\.html/);
     assert.equal(raw.config.auth.basic.password, 'secret-pass'); // 同じオリジンなので引き継ぐ
+    // 同じプロジェクトに同じURL・同じ端末の設定があれば、もう一度選んでも作らない
+    const again = await (await fetch(`${B}/api/crawls/${c0.id}/projects`, { method: 'POST', headers: json, body: JSON.stringify({ patterns: ['/demo-site/next.html'] }) })).json();
+    assert.equal(again.created.length, 0);
+    assert.equal(again.skipped.length, 1);
+    assert.equal(again.skipped[0].existing, created[0].name);
+    // 計測用のクエリや # が違うだけでも同じURLとみなす（既存の設定がそうなっていても）
+    await fetch(`${B}/api/projects/${created[0].id}`, { method: 'PUT', headers: json, body: JSON.stringify({ config: { url: `${raw.config.url}?utm_source=x#top` } }) });
+    assert.equal((await (await fetch(`${B}/api/crawls/${c0.id}/projects`, { method: 'POST', headers: json, body: JSON.stringify({ patterns: ['/demo-site/next.html'] }) })).json()).created.length, 0);
     assert.equal((await fetch(`${B}/api/crawls/${c0.id}/projects`, { method: 'POST', headers: json, body: JSON.stringify({ patterns: ['/nope'] }) })).status, 400);
     const after = await (await fetch(`${B}/api/crawls/${c0.id}`)).json();
     assert.ok(after.result.patterns.find((p: any) => p.pattern === '/demo-site/next.html').projects.length >= 1);

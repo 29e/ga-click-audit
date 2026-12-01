@@ -15,7 +15,7 @@ import { launchBrowser } from './browser.js';
 import { contextBaseOptions, snapshot } from './runner.js';
 import { resolveConfig, type AuditConfig, type LoginConfig, type Whitelist } from './config.js';
 import { CrawlCancelled, crawlSite, resolveCrawlOptions, type CrawlOptions, type CrawlResult } from './crawl.js';
-import { matchesPattern } from './url-patterns.js';
+import { matchesPattern, normalizeUrl } from './url-patterns.js';
 import { filterStorageState } from './session-filter.js';
 import { regexRisk, regexTest } from './safe-regex.js';
 import { isDevice, type DeviceChoice } from './devices.js';
@@ -288,6 +288,14 @@ async function projectsFromCrawl(meta: CrawlMeta, r: CrawlResult, picked: string
   const session = (await getCrawlSession(meta.id)) ?? base?.session;
   const created: { id: string; name: string; url: string }[] = [];
   const notes: string[] = [];
+  // 入れる先のプロジェクトに、同じURL・同じ端末の設定がすでにあれば作らない（今回作った分どうしも）。
+  // 端末が違えば別の監査なので作る。URLは # と計測用のクエリを落とし、クエリの順番をそろえて比べる
+  const sameKey = (url: string | undefined, device: string | undefined) => `${device || 'pc'} ${normalizeUrl(url ?? '') ?? url ?? ''}`;
+  const existing = new Map<string, string>();
+  for (const pr of await listProjects()) {
+    if ((pr.groupId || undefined) === groupId && pr.config.url) existing.set(sameKey(pr.config.url, pr.config.device), pr.name);
+  }
+  const skipped: { pattern: string; url: string; existing: string }[] = [];
   for (const key of picked) {
     // 対象ドメインでサブドメインもたどると、別のホストに同じパターンがありうるので、オリジン＋パターンで選ぶ（古い画面からはパターンだけ）
     const pat = r.patterns.find((p) => p.origin + p.pattern === key) ?? r.patterns.find((p) => p.pattern === key);
@@ -298,6 +306,8 @@ async function projectsFromCrawl(meta: CrawlMeta, r: CrawlResult, picked: string
     config.url = pat.representative;
     // 巡回した端末で見つけたページなので、作る設定もその端末にする（スマホ専用のページ・作りの違いがあるため）
     if (meta.device) config.device = meta.device;
+    const dupOf = existing.get(sameKey(config.url, config.device));
+    if (dupOf !== undefined) { skipped.push({ pattern: `${host}${pat.pattern}`, url: pat.representative, existing: dupOf }); continue; }
     // 巡回画面で入れたログインの設定（空にしたときは null）で上書きする
     if (meta.login !== undefined) { if (meta.login) config.login = meta.login; else delete config.login; }
     const basic = config.auth?.basic;
@@ -318,8 +328,9 @@ async function projectsFromCrawl(meta: CrawlMeta, r: CrawlResult, picked: string
     };
     await saveProject(pr);
     created.push({ id: pr.id, name: pr.name, url: pat.representative });
+    existing.set(sameKey(config.url, config.device), pr.name);
   }
-  return { created, notes, groupId: groupId ?? null };
+  return { created, skipped, notes, groupId: groupId ?? null };
 }
 
 /** 巡回の結果に、ホストが2つ以上あるか（対象ドメインでサブドメインもたどったとき） */
